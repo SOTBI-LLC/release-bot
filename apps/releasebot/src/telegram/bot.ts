@@ -2,8 +2,11 @@ import { createTelegramBot } from '@bots/telegram-worker';
 import type { Bot, Context } from 'grammy';
 import { ACTION_DEPLOY, ACTION_NOOP, ACTION_RELEASE, parseCallbackData } from '../domain/callback';
 import type { Env } from '../env';
+import { CALLBACK_PREFIX } from '../jira/card';
 import { dispatchWorkflow } from '../github/client';
 import { getReleaseStore } from '../storage/client';
+import { isAllowedUser } from './access';
+import { handleJiraMergeCallback } from './jiraMerge';
 import { environmentKeyboard, postDeployEnvironmentKeyboard } from './view';
 
 export function createBot(env: Env): Bot {
@@ -27,6 +30,11 @@ async function handleCallback(ctx: Context, env: Env): Promise<void> {
 			text: 'You are not allowed to release this service',
 			show_alert: true,
 		});
+		return;
+	}
+
+	if (data.startsWith(`${CALLBACK_PREFIX}:`)) {
+		await handleJiraMergeCallback(ctx, env);
 		return;
 	}
 
@@ -90,12 +98,4 @@ async function handleCallback(ctx: Context, env: Env): Promise<void> {
 			reply_markup: postDeployEnvironmentKeyboard(callbackData.releaseId, status.devDone, status.prodDone),
 		});
 	}
-}
-
-function isAllowedUser(env: Env, userId: number): boolean {
-	return env.TELEGRAM_ALLOWED_USER_IDS.split(',')
-		.map((value) => value.trim())
-		.filter(Boolean)
-		.map(Number)
-		.includes(userId);
 }

@@ -13,6 +13,11 @@ export default defineConfig({
 					TELEGRAM_WEBHOOK_SECRET_TOKEN: 'test-webhook-secret',
 					GITHUB_TOKEN: 'test-github-token',
 					RELEASEBOT_SHARED_SECRET: 'test-build-secret',
+					JIRA_WEBHOOK_SECRET: 'test-jira-secret',
+					JIRA_API_TOKEN: 'test-jira-token',
+					GITHUB_MERGE_TOKEN: 'test-merge-token',
+					// Тесты включают интеграцию явно; в wrangler.jsonc она выключена до настройки правила Jira.
+					JIRA_MERGE_ENABLED: 'true',
 				},
 			},
 		}),

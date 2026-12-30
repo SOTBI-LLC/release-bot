@@ -1,0 +1,316 @@
+// Доступ к SQLite координатора: каждый запрос — литеральный текст с позиционными `?`-биндингами,
+// значения никогда не попадают в текст запроса. Логика фаз находится в coordinator.ts.
+// Состояние попытки разнесено по трём таблицам: расписание, итог и карточка Telegram.
+import type { CardPhase, CardPullStatus } from './card';
+
+export interface AttemptRow {
+	generation: number;
+	transitionId: string | null;
+	transitionedAt: number;
+	fromStatusId: string;
+	changelogId: string | null;
+	issueId: string;
+	issueKey: string;
+	startedAt: number;
+	deadline: number;
+	nextCheckAt: number | null;
+	scope: string;
+	phase: CardPhase;
+	reason: string | null;
+	note: string | null;
+	failures: number;
+	cardMessageId: number | null;
+	cardStatus: 'none' | 'sent' | 'failed';
+	cardAttempts: number;
+	cardHash: string | null;
+	mergesStartedAt: number | null;
+	finishedAt: number | null;
+	createdBy: 'webhook' | 'retry';
+}
+
+// Строки описаны типами-алиасами: они удовлетворяют Record<string, SqlStorageValue> для sql.exec<T>.
+export type PullRow = {
+	generation: number;
+	repo: string;
+	number: number;
+	headRef: string;
+	headSha: string;
+	title: string;
+	status: CardPullStatus;
+	detail: string | null;
+	intentAt: number | null;
+	resultAt: number | null;
+	resultCode: string | null;
+};
+
+export interface NewAttempt {
+	generation: number;
+	transitionedAt: number;
+	fromStatusId: string;
+	changelogId: string | null;
+	startedAt: number;
+	deadline: number;
+	scope: string;
+	createdBy: 'webhook' | 'retry';
+}
+
+export interface NewPull {
+	repo: string;
+	number: number;
+	headRef: string;
+	headSha: string;
+	title: string;
+}
+
+type AttemptRecord = {
+	generation: number;
+	transition_id: string | null;
+	transitioned_at: number;
+	from_status_id: string;
+	changelog_id: string | null;
+	started_at: number;
+	deadline: number;
+	next_check_at: number | null;
+	scope: string;
+	phase: string;
+	failures: number;
+	created_by: string;
+};
+
+type ResultRecord = {
+	reason: string | null;
+	note: string | null;
+	merges_started_at: number | null;
+	finished_at: number | null;
+};
+
+type CardRecord = {
+	message_id: number | null;
+	status: string;
+	attempts: number;
+	hash: string | null;
+};
+
+export class CoordinatorStore {
+	private readonly sql: SqlStorage;
+
+	constructor(storage: DurableObjectStorage) {
+		this.sql = storage.sql;
+	}
+
+	initialize(): void {
+		this.sql.exec('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), issue_id TEXT NOT NULL, issue_key TEXT NOT NULL)');
+		this.sql.exec("INSERT OR IGNORE INTO state(id, issue_id, issue_key) VALUES (1, '', '')");
+		this.sql.exec('CREATE TABLE IF NOT EXISTS events (event_key TEXT PRIMARY KEY, issue_id TEXT NOT NULL, issue_key TEXT NOT NULL, transitioned_at INTEGER NOT NULL, from_status_id TEXT NOT NULL, to_status_id TEXT NOT NULL, received_at INTEGER NOT NULL, generation INTEGER NOT NULL, outcome TEXT)');
+		this.sql.exec('CREATE TABLE IF NOT EXISTS transitions (transition_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, transitioned_at INTEGER NOT NULL)');
+		this.sql.exec('CREATE TABLE IF NOT EXISTS attempts (generation INTEGER PRIMARY KEY, transition_id TEXT, transitioned_at INTEGER NOT NULL, from_status_id TEXT NOT NULL, changelog_id TEXT, started_at INTEGER NOT NULL, deadline INTEGER NOT NULL, next_check_at INTEGER, scope TEXT NOT NULL, phase TEXT NOT NULL, failures INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL)');
+		this.sql.exec('CREATE TABLE IF NOT EXISTS attempt_results (generation INTEGER PRIMARY KEY, reason TEXT, note TEXT, merges_started_at INTEGER, finished_at INTEGER)');
+		this.sql.exec('CREATE TABLE IF NOT EXISTS attempt_cards (generation INTEGER PRIMARY KEY, message_id INTEGER, status TEXT NOT NULL, attempts INTEGER NOT NULL, hash TEXT)');
+		this.sql.exec('CREATE TABLE IF NOT EXISTS pulls (generation INTEGER NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, head_ref TEXT NOT NULL, head_sha TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, detail TEXT, intent_at INTEGER, result_at INTEGER, result_code TEXT, PRIMARY KEY (generation, repo, number))');
+		this.sql.exec('CREATE TABLE IF NOT EXISTS repositories (generation INTEGER NOT NULL, repo TEXT NOT NULL, squash_allowed INTEGER NOT NULL, PRIMARY KEY (generation, repo))');
+	}
+
+	state(): { issueId: string; issueKey: string } {
+		return this.sql.exec<{ issueId: string; issueKey: string }>('SELECT issue_id AS issueId, issue_key AS issueKey FROM state WHERE id = 1').one();
+	}
+
+	setIssue(issueId: string, issueKey: string): void {
+		this.sql.exec('UPDATE state SET issue_id = ?, issue_key = ? WHERE id = 1', issueId, issueKey);
+	}
+
+	/** Возвращает false, когда событие с таким ключом уже было принято. */
+	insertEvent(key: string, issueId: string, issueKey: string, transitionedAt: number, fromStatusId: string, toStatusId: string, receivedAt: number): boolean {
+		return this.sql.exec('INSERT OR IGNORE INTO events(event_key, issue_id, issue_key, transitioned_at, from_status_id, to_status_id, received_at, generation) VALUES (?, ?, ?, ?, ?, ?, ?, 0)', key, issueId, issueKey, transitionedAt, fromStatusId, toStatusId, receivedAt).rowsWritten > 0;
+	}
+
+	assignEvent(key: string, generation: number): void {
+		this.sql.exec('UPDATE events SET generation = ? WHERE event_key = ?', generation, key);
+	}
+
+	markEventDuplicate(generation: number): void {
+		this.sql.exec("UPDATE events SET outcome = 'duplicate' WHERE generation = ?", generation);
+	}
+
+	latestGeneration(): number {
+		return this.sql.exec<{ generation: number | null }>('SELECT MAX(generation) AS generation FROM attempts').one().generation ?? 0;
+	}
+
+	attempt(generation: number): AttemptRow | undefined {
+		const record = this.sql.exec<AttemptRecord>('SELECT * FROM attempts WHERE generation = ?', generation).toArray()[0];
+		if (!record) return undefined;
+		const result = this.sql.exec<ResultRecord>('SELECT * FROM attempt_results WHERE generation = ?', generation).toArray()[0];
+		const card = this.sql.exec<CardRecord>('SELECT * FROM attempt_cards WHERE generation = ?', generation).toArray()[0];
+		const state = this.state();
+		return {
+			generation: record.generation,
+			transitionId: record.transition_id,
+			transitionedAt: record.transitioned_at,
+			fromStatusId: record.from_status_id,
+			changelogId: record.changelog_id,
+			issueId: state.issueId,
+			issueKey: state.issueKey,
+			startedAt: record.started_at,
+			deadline: record.deadline,
+			nextCheckAt: record.next_check_at,
+			scope: record.scope,
+			phase: record.phase as CardPhase,
+			reason: result?.reason ?? null,
+			note: result?.note ?? null,
+			failures: record.failures,
+			cardMessageId: card?.message_id ?? null,
+			cardStatus: (card?.status ?? 'none') as AttemptRow['cardStatus'],
+			cardAttempts: card?.attempts ?? 0,
+			cardHash: card?.hash ?? null,
+			mergesStartedAt: result?.merges_started_at ?? null,
+			finishedAt: result?.finished_at ?? null,
+			createdBy: record.created_by as AttemptRow['createdBy'],
+		};
+	}
+
+	activeGenerations(now: number): number[] {
+		return this.sql.exec<{ generation: number }>("SELECT generation FROM attempts WHERE phase IN ('verifying', 'discovering', 'waiting', 'merging') AND next_check_at IS NOT NULL AND next_check_at <= ? ORDER BY generation DESC", now).toArray().map((row) => row.generation);
+	}
+
+	/** Все активные попытки независимо от расписания: для немедленной остановки при выключении. */
+	allActiveGenerations(): number[] {
+		return this.sql.exec<{ generation: number }>("SELECT generation FROM attempts WHERE phase IN ('verifying', 'discovering', 'waiting', 'merging') ORDER BY generation DESC").toArray().map((row) => row.generation);
+	}
+
+	insertAttempt(attempt: NewAttempt): void {
+		this.sql.exec("INSERT INTO attempts(generation, transition_id, transitioned_at, from_status_id, changelog_id, started_at, deadline, next_check_at, scope, phase, created_by) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, 'verifying', ?)", attempt.generation, attempt.transitionedAt, attempt.fromStatusId, attempt.changelogId, attempt.startedAt, attempt.deadline, attempt.startedAt, attempt.scope, attempt.createdBy);
+		this.sql.exec('INSERT INTO attempt_results(generation) VALUES (?)', attempt.generation);
+		this.sql.exec("INSERT INTO attempt_cards(generation, message_id, status, attempts) VALUES (?, NULL, 'none', 0)", attempt.generation);
+	}
+
+	/** Попытка, к которой относится событие; 0, пока попытка не создана. */
+	eventGeneration(key: string): number {
+		return this.sql.exec<{ generation: number }>('SELECT generation FROM events WHERE event_key = ?', key).toArray()[0]?.generation ?? 0;
+	}
+
+	/** Подтверждённый переход: попытка переходит к поиску PR; false — попытка уже отменена. */
+	confirmTransition(generation: number, transitionId: string, transitionedAt: number, now: number): boolean {
+		const confirmed = this.sql.exec("UPDATE attempts SET transition_id = ?, transitioned_at = ?, phase = 'discovering', next_check_at = ?, failures = 0 WHERE generation = ? AND phase = 'verifying'", transitionId, transitionedAt, now, generation).rowsWritten > 0;
+		if (confirmed) this.sql.exec('INSERT OR IGNORE INTO transitions(transition_id, generation, transitioned_at) VALUES (?, ?, ?)', transitionId, generation, transitionedAt);
+		return confirmed;
+	}
+
+	transitionHandled(transitionId: string, generation: number): boolean {
+		return this.sql.exec('SELECT transition_id FROM transitions WHERE transition_id = ? AND generation != ?', transitionId, generation).toArray().length > 0;
+	}
+
+	/** Снимок группы найден; false — попытка уже отменена, и снимок сохранять нельзя. */
+	startWaiting(generation: number, now: number): boolean {
+		return this.sql.exec("UPDATE attempts SET phase = 'waiting', next_check_at = ?, failures = 0 WHERE generation = ? AND phase = 'discovering'", now, generation).rowsWritten > 0;
+	}
+
+	/** Синхронная заявка на начало слияния; false — попытка уже не ждёт (например, отменена). */
+	claimMerging(generation: number, now: number, resumeAt: number): boolean {
+		const claimed = this.sql.exec("UPDATE attempts SET phase = 'merging', next_check_at = ? WHERE generation = ? AND phase = 'waiting'", resumeAt, generation).rowsWritten > 0;
+		if (claimed) this.sql.exec('UPDATE attempt_results SET merges_started_at = ? WHERE generation = ?', now, generation);
+		return claimed;
+	}
+
+	cancelWaiting(generation: number, reason: string, now: number): boolean {
+		const cancelled = this.sql.exec("UPDATE attempts SET phase = 'cancelled', next_check_at = NULL WHERE generation = ? AND phase IN ('verifying', 'discovering', 'waiting')", generation).rowsWritten > 0;
+		if (cancelled) this.sql.exec('UPDATE attempt_results SET reason = ?, finished_at = ? WHERE generation = ?', reason, now, generation);
+		return cancelled;
+	}
+
+	/** Отменяет остальные ожидающие попытки той же задачи и возвращает их номера. */
+	cancelOtherWaiting(generation: number, reason: string, now: number): number[] {
+		const other = this.sql.exec<{ generation: number }>("SELECT generation FROM attempts WHERE phase IN ('discovering', 'waiting') AND generation != ?", generation).toArray().map((row) => row.generation);
+		for (const superseded of other) {
+			this.sql.exec("UPDATE attempts SET phase = 'cancelled', next_check_at = NULL WHERE generation = ?", superseded);
+			this.sql.exec('UPDATE attempt_results SET reason = ?, finished_at = ? WHERE generation = ?', reason, now, superseded);
+		}
+		return other;
+	}
+
+	postpone(generation: number, failures: number, nextCheckAt: number): void {
+		this.sql.exec('UPDATE attempts SET failures = ?, next_check_at = ? WHERE generation = ?', failures, nextCheckAt, generation);
+	}
+
+	touch(generation: number, resumeAt: number): void {
+		this.sql.exec('UPDATE attempts SET next_check_at = ? WHERE generation = ?', resumeAt, generation);
+	}
+
+	/** Завершает активную попытку; false — она уже завершена или отменена, итог не перезаписывается. */
+	finish(generation: number, phase: CardPhase, reason: string | null, note: string | null, now: number): boolean {
+		const finished = this.sql.exec("UPDATE attempts SET phase = ?, next_check_at = NULL WHERE generation = ? AND phase IN ('verifying', 'discovering', 'waiting', 'merging')", phase, generation).rowsWritten > 0;
+		if (finished) this.sql.exec('UPDATE attempt_results SET reason = ?, note = ?, finished_at = ? WHERE generation = ?', reason, note, now, generation);
+		return finished;
+	}
+
+	pulls(generation: number): PullRow[] {
+		return this.sql.exec<PullRow>('SELECT generation, repo, number, head_ref AS headRef, head_sha AS headSha, title, status, detail, intent_at AS intentAt, result_at AS resultAt, result_code AS resultCode FROM pulls WHERE generation = ? ORDER BY repo, number', generation).toArray();
+	}
+
+	insertPulls(generation: number, pulls: NewPull[]): void {
+		for (const pull of pulls) {
+			this.sql.exec("INSERT INTO pulls(generation, repo, number, head_ref, head_sha, title, status) VALUES (?, ?, ?, ?, ?, ?, 'pending')", generation, pull.repo, pull.number, pull.headRef, pull.headSha, pull.title);
+		}
+	}
+
+	setPullStatus(generation: number, repo: string, number: number, status: CardPullStatus, detail: string | null): void {
+		this.sql.exec('UPDATE pulls SET status = ?, detail = ? WHERE generation = ? AND repo = ? AND number = ?', status, detail, generation, repo, number);
+	}
+
+	recordMergeIntent(generation: number, repo: string, number: number, now: number): void {
+		this.sql.exec("UPDATE pulls SET status = 'merging', intent_at = ?, detail = NULL WHERE generation = ? AND repo = ? AND number = ?", now, generation, repo, number);
+	}
+
+	recordMergeResult(generation: number, repo: string, number: number, status: 'merged' | 'failed' | 'unconfirmed', code: string, now: number): void {
+		this.sql.exec('UPDATE pulls SET status = ?, result_at = ?, result_code = ? WHERE generation = ? AND repo = ? AND number = ?', status, now, code, generation, repo, number);
+	}
+
+	skipRemaining(generation: number, detail: string): void {
+		this.sql.exec("UPDATE pulls SET status = 'skipped', detail = ? WHERE generation = ? AND status IN ('pending', 'ready', 'waiting', 'blocked')", detail, generation);
+	}
+
+	hasMergedPull(generation: number): boolean {
+		return this.sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM pulls WHERE generation = ? AND status = 'merged'", generation).one().count > 0;
+	}
+
+	hasRepositorySettings(generation: number, repo: string): boolean {
+		return this.sql.exec('SELECT repo FROM repositories WHERE generation = ? AND repo = ?', generation, repo).toArray().length > 0;
+	}
+
+	saveSquashAllowed(generation: number, repo: string, allowed: boolean): void {
+		this.sql.exec('INSERT OR REPLACE INTO repositories(generation, repo, squash_allowed) VALUES (?, ?, ?)', generation, repo, allowed ? 1 : 0);
+	}
+
+	squashAllowed(generation: number, repo: string): boolean {
+		return this.sql.exec<{ allowed: number }>('SELECT squash_allowed AS allowed FROM repositories WHERE generation = ? AND repo = ?', generation, repo).toArray()[0]?.allowed === 1;
+	}
+
+	setCardSent(generation: number, messageId: number, hash: string): void {
+		this.sql.exec("UPDATE attempt_cards SET status = 'sent', message_id = ?, hash = ? WHERE generation = ?", messageId, hash, generation);
+	}
+
+	setCardHash(generation: number, hash: string): void {
+		this.sql.exec('UPDATE attempt_cards SET hash = ? WHERE generation = ?', hash, generation);
+	}
+
+	setCardFailed(generation: number): void {
+		this.sql.exec("UPDATE attempt_cards SET status = 'failed' WHERE generation = ?", generation);
+	}
+
+	countCardAttempt(generation: number): void {
+		this.sql.exec('UPDATE attempt_cards SET attempts = attempts + 1 WHERE generation = ?', generation);
+	}
+
+	prune(generation: number, now: number, keepAttempts: number, eventRetentionMs: number): void {
+		const cutoff = generation - keepAttempts;
+		this.sql.exec('DELETE FROM pulls WHERE generation <= ?', cutoff);
+		this.sql.exec('DELETE FROM repositories WHERE generation <= ?', cutoff);
+		this.sql.exec('DELETE FROM attempt_results WHERE generation <= ?', cutoff);
+		this.sql.exec('DELETE FROM attempt_cards WHERE generation <= ?', cutoff);
+		this.sql.exec('DELETE FROM attempts WHERE generation <= ?', cutoff);
+		this.sql.exec('DELETE FROM events WHERE received_at < ?', now - eventRetentionMs);
+	}
+
+	/** Ближайшее из времён проверки активных попыток; для ожидающих — не позже их срока. */
+	nextAlarmTime(): number | null {
+		return this.sql.exec<{ at: number | null }>("SELECT MIN(CASE WHEN phase = 'merging' THEN next_check_at ELSE MIN(next_check_at, deadline) END) AS at FROM attempts WHERE phase IN ('verifying', 'discovering', 'waiting', 'merging') AND next_check_at IS NOT NULL").one().at;
+	}
+}

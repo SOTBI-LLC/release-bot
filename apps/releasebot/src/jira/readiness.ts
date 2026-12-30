@@ -1,0 +1,136 @@
+import { JIRA_BASE_BRANCH } from './config';
+
+export interface CheckRun {
+	id: number;
+	name: string;
+	status: string;
+	conclusion: string | null;
+}
+
+export interface CommitStatus {
+	id: number;
+	context: string;
+	state: string;
+	updatedAt: number;
+}
+
+export interface CombinedStatus {
+	state: string;
+	totalCount: number;
+	statuses: CommitStatus[];
+}
+
+export type CiVerdict =
+	| { state: 'passed' }
+	| { state: 'running'; detail: string }
+	| { state: 'unknown' }
+	| { state: 'failed'; detail: string };
+
+// `stale` — результат заменён повторным запуском; учитывается только последний запуск с тем же именем.
+const FAILED_CHECK_CONCLUSIONS = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure']);
+const FAILED_STATUS_STATES = new Set(['failure', 'error']);
+
+function latestByIdentity<T>(items: T[], identity: (item: T) => string, order: (item: T) => number): T[] {
+	const latest = new Map<string, T>();
+	for (const item of items) {
+		const key = identity(item);
+		const current = latest.get(key);
+		if (!current || order(item) > order(current)) latest.set(key, item);
+	}
+	return [...latest.values()];
+}
+
+/**
+ * Оценивает CI проверяемой версии по Check Runs и статусам коммита. Успех подтверждается только
+ * завершённым успешным результатом; пустые commit statuses при успешных Actions — норма,
+ * а отсутствие любых данных — неизвестное состояние, а не успех.
+ */
+export function evaluateCi(checkRuns: CheckRun[], combined: CombinedStatus): CiVerdict {
+	const runs = latestByIdentity(
+		checkRuns.filter((run) => run.conclusion !== 'stale'),
+		(run) => run.name,
+		(run) => run.id,
+	);
+	const statuses = latestByIdentity(
+		combined.statuses,
+		(status) => status.context,
+		(status) => status.updatedAt || status.id,
+	);
+
+	const failures = [
+		...runs.filter((run) => run.status === 'completed' && run.conclusion !== null && FAILED_CHECK_CONCLUSIONS.has(run.conclusion))
+			.map((run) => `${run.name}: ${run.conclusion}`),
+		...statuses.filter((status) => FAILED_STATUS_STATES.has(status.state)).map((status) => `${status.context}: ${status.state}`),
+	];
+	if (failures.length > 0) return { state: 'failed', detail: failures.join(', ') };
+
+	const running = [
+		...runs.filter((run) => run.status !== 'completed' || run.conclusion === null).map((run) => run.name),
+		...statuses.filter((status) => status.state === 'pending').map((status) => status.context),
+	];
+	if (running.length > 0) return { state: 'running', detail: running.join(', ') };
+
+	return runs.length + statuses.length === 0 ? { state: 'unknown' } : { state: 'passed' };
+}
+
+export interface PullReadinessInput {
+	pull: {
+		state: string;
+		merged: boolean;
+		draft: boolean;
+		baseRef: string;
+		repo: string;
+		headRepo: string | null;
+		mergeable: boolean | null;
+		mergeableState: string | null;
+	};
+	ci: CiVerdict;
+	squashAllowed: boolean;
+}
+
+export type WaitReason = 'ci_running' | 'ci_unknown' | 'mergeability' | 'rules' | 'unstable';
+export type BlockReason = 'draft' | 'base_changed' | 'fork' | 'closed' | 'squash_disabled' | 'conflict' | 'ci_failed';
+
+export type PullVerdict =
+	| { state: 'ready' }
+	| { state: 'waiting'; reason: WaitReason; detail: string }
+	| { state: 'blocked'; reason: BlockReason; detail: string };
+
+/**
+ * Готовность одного PR: открыт, не черновик, из того же репозитория, без конфликтов,
+ * squash разрешён, CI проверенной версии успешен и GitHub не запрещает слияние.
+ * Ревью и актуальность относительно master требуются только если их требует сам GitHub
+ * (`mergeable_state === 'blocked'`); отставание ветки само по себе не препятствует.
+ */
+export function evaluatePull({ pull, ci, squashAllowed }: PullReadinessInput): PullVerdict {
+	if (pull.draft) return { state: 'blocked', reason: 'draft', detail: 'черновик' };
+	if (pull.baseRef !== JIRA_BASE_BRANCH) return { state: 'blocked', reason: 'base_changed', detail: `базовая ветка ${pull.baseRef}` };
+	if (pull.headRepo === null || pull.headRepo.toLowerCase() !== pull.repo.toLowerCase()) {
+		return { state: 'blocked', reason: 'fork', detail: 'исходная ветка из другого репозитория (форк)' };
+	}
+	if (!squashAllowed) return { state: 'blocked', reason: 'squash_disabled', detail: 'squash запрещён настройками репозитория' };
+	if (pull.merged || pull.state !== 'open') return { state: 'blocked', reason: 'closed', detail: 'PR закрыт' };
+	if (pull.mergeable === false || pull.mergeableState === 'dirty') {
+		return { state: 'blocked', reason: 'conflict', detail: 'конфликт с master' };
+	}
+	if (ci.state === 'failed') return { state: 'blocked', reason: 'ci_failed', detail: `CI: ${ci.detail}` };
+	if (ci.state === 'running') return { state: 'waiting', reason: 'ci_running', detail: `CI выполняется: ${ci.detail}` };
+	if (ci.state === 'unknown') return { state: 'waiting', reason: 'ci_unknown', detail: 'нет результатов CI для этой версии' };
+	if (pull.mergeable === null || pull.mergeable === undefined || pull.mergeableState === null || pull.mergeableState === 'unknown') {
+		return { state: 'waiting', reason: 'mergeability', detail: 'GitHub вычисляет возможность слияния' };
+	}
+	if (pull.mergeableState === 'blocked') {
+		return { state: 'waiting', reason: 'rules', detail: 'ожидает обязательного одобрения или правил GitHub' };
+	}
+	if (pull.mergeableState === 'unstable') return { state: 'waiting', reason: 'unstable', detail: 'есть непрошедший статус коммита' };
+	return { state: 'ready' };
+}
+
+export type GroupVerdict = { state: 'ready' } | { state: 'waiting' } | { state: 'blocked'; reason: BlockReason; detail: string };
+
+/** При сочетании причин блокирующая важнее ожидания: один заблокированный PR останавливает всю группу. */
+export function evaluateGroup(verdicts: PullVerdict[]): GroupVerdict {
+	const blocked = verdicts.find((verdict): verdict is Extract<PullVerdict, { state: 'blocked' }> => verdict.state === 'blocked');
+	if (blocked) return { state: 'blocked', reason: blocked.reason, detail: blocked.detail };
+	return verdicts.some((verdict) => verdict.state === 'waiting') ? { state: 'waiting' } : { state: 'ready' };
+}
