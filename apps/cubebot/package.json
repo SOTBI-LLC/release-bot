@@ -1,0 +1,24 @@
+{
+	"name": "@bots/cubebot",
+	"version": "0.0.1",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"emulate": "wrangler dev --config wrangler.emulator.jsonc --local --ip 127.0.0.1 --port 8790 --persist-to .wrangler/emulator --show-interactive-dev-session=false",
+		"dev": "wrangler dev",
+		"deploy": "wrangler deploy",
+		"deploy:check": "wrangler deploy --dry-run",
+		"test": "vitest",
+		"test:run": "vitest run",
+		"typecheck": "node scripts/draw.mjs && wrangler types && tsc -p tsconfig.json && tsc -p test/tsconfig.json",
+		"cf-typegen": "wrangler types"
+	},
+	"dependencies": {
+		"@bots/telegram-worker": "0.0.1",
+		"grammy": "^1.44.0",
+		"hono": "^4.12.26"
+	},
+	"devDependencies": {
+		"sharp": "0.34.5"
+	}
+}

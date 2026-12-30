@@ -1,0 +1,13 @@
+{
+	"$schema": "../../node_modules/wrangler/config-schema.json",
+	"name": "cubebot-emulator",
+	"main": "emulator/index.mjs",
+	"workers_dev": false,
+	"compatibility_date": "2026-06-19",
+	"compatibility_flags": ["nodejs_compat"],
+	"build": { "command": "node scripts/draw.mjs", "watch_dir": ["scripts", "src", "emulator"] },
+	"durable_objects": {
+		"bindings": [{ "name": "FAVORITES", "class_name": "Favorites" }]
+	},
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["Favorites"] }]
+}

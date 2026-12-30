@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cubebot · Local chat</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101d2b;color:#edf5ff;font:15px/1.45 system-ui,sans-serif}
+main{max-width:720px;margin:auto;height:100dvh;display:flex;flex-direction:column;background:#192d41}
+header,footer{background:#203950;padding:14px 18px}
+header,form,nav,.row{display:flex;gap:6px;align-items:center}
+header{gap:12px}
+.logo{width:39px;height:39px;background:repeating-linear-gradient(90deg,transparent 0 11px,#203950 11px 14px),repeating-linear-gradient(transparent 0 11px,#203950 11px 14px),#ffda36;border-radius:4px}
+strong{font-size:18px}small{display:block;color:#a2c6dd}
+select,button,input{font:inherit;color:inherit;border:none;border-radius:10px;padding:9px;background:#335673;cursor:pointer}
+select{margin-left:auto;max-width:43%}
+button:hover{background:#447599}
+#chat{overflow:auto;flex:1;padding:16px;background:radial-gradient(#294055 1px, transparent 1px) 0 0/18px 18px}
+article{width:fit-content;max-width:min(100%,510px);margin-bottom:16px;overflow-wrap:anywhere}
+.body,.mine{white-space:pre-wrap;border-radius:14px;padding:13px;background:#233f58}
+.mine{margin-left:auto;background:#206b9c}
+code{font-size:15px;color:#ffe576;user-select:all}
+img{width:100%;max-height:390px;object-fit:contain;background:#101d2b;display:block;border-radius:14px 14px 0 0}
+img+.body{border-radius:0 0 14px 14px}
+.row{margin-top:5px}
+.row button{flex:1;padding:8px 3px;font-weight:600}
+nav{overflow-x:auto;gap:clamp(4px,1.3vw,6px);margin-bottom:8px}
+nav button{flex:1 0 auto;min-height:36px;white-space:nowrap;color:#bce7ff;padding:6px clamp(3px,1.3vw,10px);font-size:clamp(12px,3.6vw,14px);font-weight:600}
+input{flex:1;min-width:0;cursor:text;background:#132b3e}
+input::placeholder{color:#a2c6dd}
+form button{background:#1978ae;font-weight:600}
+#notice{position:fixed;top:80px;left:50%;transform:translateX(-50%);background:#fff;color:#132b3e;border-radius:12px;padding:8px 16px}
+#notice:empty{display:none}
+@media(max-width:500px){header,footer,#chat{padding:10px}body{font-size:14px}}
+</style>
+<main>
+<header><div class="logo"></div><div><strong>Cubebot</strong><small>Local chat</small></div>
+<select id="profile" aria-label="Test profile"><option value="1">Profile 1</option><option value="2">Profile 2</option></select></header>
+<section id="chat" aria-live="polite"></section>
+<footer><nav aria-label="Quick actions"></nav><form><input maxlength="4096" aria-label="Message" placeholder="Enter a case number or name" autocomplete="off" required><button>Send</button></form></footer>
+</main>
+<div id="notice" role="status"></div>
+<script>
+const chat = document.querySelector('#chat');
+const profile = document.querySelector('select');
+const input = document.querySelector('input');
+const notice = document.querySelector('#notice');
+let timer;
+function notify(text) {
+	clearTimeout(timer);
+	notice.textContent = text;
+	timer = setTimeout(() => notice.textContent = '', 2600);
+}
+function button(label, action) {
+	const el = document.createElement('button');
+	el.textContent = label;
+	el.onclick = action;
+	return el;
+}
+async function copyText(value) {
+	try {
+		await navigator.clipboard.writeText(value);
+		notify('Copied');
+	} catch {
+		notify('Select the scramble and copy it manually.');
+	}
+}
+function render(reply, target) {
+	const card = target || document.createElement('article');
+	card.replaceChildren();
+	if (reply.image) {
+		const img = new Image();
+		img.src = 'data:image/png;base64,' + reply.image;
+		img.alt = 'Cube diagrams';
+		img.onload = () => card.scrollIntoView({block:'nearest'});
+		card.append(img);
+	}
+	const body = document.createElement('div');
+	body.className = 'body';
+	// Render only the two formatting tags used by the bot.
+	const parts = reply.body.split(/(<b>.*?<\/b>|<code>.*?<\/code>)/g);
+	for (const part of parts) {
+		const match = part.match(/^<(b|code)>(.*?)<\/\1>$/);
+		if (!match) body.append(part);
+		else {
+			const el = document.createElement(match[1]);
+			el.textContent = match[2];
+			body.append(el);
+		}
+	}
+	card.append(body);
+	for (const buttons of reply.buttons || []) {
+		const row = document.createElement('div');
+		row.className = 'row';
+		for (const item of buttons) {
+			const action = item.copy_text ? () => copyText(item.copy_text.text) : () => send({data:item.callback_data}, card);
+			row.append(button(item.text, action));
+		}
+		card.append(row);
+	}
+	if (!target) chat.append(card);
+	card.scrollIntoView({block:card.offsetHeight > chat.clientHeight ? 'start' : 'nearest'});
+}
+async function send(update, target) {
+	if (profile.disabled) return;
+	profile.disabled = true;
+	if (update.text) {
+		const msg = document.createElement('article');
+		msg.className = 'mine';
+		msg.textContent = update.text;
+		chat.append(msg);
+		chat.scrollTop = chat.scrollHeight;
+	}
+	try {
+		const response = await fetch('/update', {method:'POST',headers:{'Content-Type':'application/json'},
+			body:JSON.stringify({user:Number(profile.value), ...update})});
+		if (!response.ok) throw new Error(response.status);
+		const reply = await response.json();
+		if (reply.notice) notify(reply.notice);
+		if (reply.body) render(reply, reply.edit ? target : null);
+	} catch {
+		notify('Could not load the reply. Check the local server.');
+	} finally { profile.disabled = false; }
+}
+document.querySelector('form').onsubmit = event => {
+	event.preventDefault();
+	if (profile.disabled || !input.value.trim()) return;
+	send({text:input.value.trim()});
+	input.value = '';
+};
+const shortcuts = [
+	['Scramble', '/scramble'],
+	['OLL', 'OLL'],
+	['PLL', 'PLL'],
+	['Help', '/help'],
+	['Menu', '/start'],
+];
+const nav = document.querySelector('nav');
+for (const [label, text] of shortcuts) {
+	nav.append(button(label, () => send({text})));
+}
+profile.onchange = () => { chat.replaceChildren(); send({text:'/start'}); };
+profile.onchange();
+</script>
+</html>

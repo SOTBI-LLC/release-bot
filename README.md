@@ -4,11 +4,14 @@
 
 Бот [releasebot](apps/releasebot/README.md) принимает уведомления из CI и запускает релизы через GitHub Actions. [alertbot](apps/alertbot/README.md) принимает Grafana Alerting webhooks и доставляет групповые сводки в Telegram через собственную Durable Object очередь с повторами до 24 часов.
 
+[cubebot](apps/cubebot/README.md) генерирует тренировочные скрамблы для 3×3 и помогает собрать последний слой после сборки жёлтого креста. В личном чате доступны OLL 21–27 и все 21 случая PLL с поиском по обозначению или схеме и выбором избранного алгоритма.
+
 ## Структура
 
 ```text
 apps/
   alertbot/                # Grafana Alerting → durable queue → Telegram
+  cubebot/                 # схемы OLL и PLL, личные избранные алгоритмы
   releasebot/              # существующий бот релизов
     src/                  # логика, HTTP-роуты, ReleaseStore
     test/                 # тесты этого Worker

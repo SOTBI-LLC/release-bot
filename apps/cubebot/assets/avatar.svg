@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 512 512" width="1024" height="1024">
+  <defs>
+    <radialGradient id="sky" cx="48%" cy="28%" r="75%">
+      <stop stop-color="#265276"/>
+      <stop offset="1" stop-color="#0c1a2e"/>
+    </radialGradient>
+    <rect id="tile" x="6" y="6" width="88" height="88" rx="16"/>
+  </defs>
+  <rect width="512" height="512" fill="url(#sky)"/>
+  <path d="M256 45 442 147V365L256 467 70 365V147Z" fill="#091628" stroke="#091628" stroke-width="12" stroke-linejoin="round"/>
+  <g transform="matrix(.62 .34 -.62 .34 256 45)">
+    <use xlink:href="#tile" x="0" y="0" fill="#489eff"/>
+    <use xlink:href="#tile" x="100" y="0" fill="#ffdc36"/>
+    <use xlink:href="#tile" x="200" y="0" fill="#489eff"/>
+    <use xlink:href="#tile" x="0" y="100" fill="#ffdc36"/>
+    <use xlink:href="#tile" x="100" y="100" fill="#ffdc36"/>
+    <use xlink:href="#tile" x="200" y="100" fill="#ffdc36"/>
+    <use xlink:href="#tile" x="0" y="200" fill="#20db9e"/>
+    <use xlink:href="#tile" x="100" y="200" fill="#ffdc36"/>
+    <use xlink:href="#tile" x="200" y="200" fill="#20db9e"/>
+  </g>
+  <g transform="matrix(.62 .34 0 .72667 70 147)">
+    <use xlink:href="#tile" x="0" y="0" fill="#ffdc36"/>
+    <use xlink:href="#tile" x="100" y="0" fill="#20db9e"/>
+    <use xlink:href="#tile" x="200" y="0" fill="#ffdc36"/>
+    <use xlink:href="#tile" x="0" y="100" fill="#20db9e"/>
+    <use xlink:href="#tile" x="100" y="100" fill="#20db9e"/>
+    <use xlink:href="#tile" x="200" y="100" fill="#20db9e"/>
+    <use xlink:href="#tile" x="0" y="200" fill="#20db9e"/>
+    <use xlink:href="#tile" x="100" y="200" fill="#20db9e"/>
+    <use xlink:href="#tile" x="200" y="200" fill="#20db9e"/>
+  </g>
+  <g transform="matrix(.62 -.34 0 .72667 256 249)">
+    <use xlink:href="#tile" x="0" y="0" fill="#ff475c"/>
+    <use xlink:href="#tile" x="100" y="0" fill="#ff8828"/>
+    <use xlink:href="#tile" x="200" y="0" fill="#ff475c"/>
+    <use xlink:href="#tile" x="0" y="100" fill="#ff8828"/>
+    <use xlink:href="#tile" x="100" y="100" fill="#ff8828"/>
+    <use xlink:href="#tile" x="200" y="100" fill="#ff8828"/>
+    <use xlink:href="#tile" x="0" y="200" fill="#ff8828"/>
+    <use xlink:href="#tile" x="100" y="200" fill="#ff8828"/>
+    <use xlink:href="#tile" x="200" y="200" fill="#ff8828"/>
+  </g>
+</svg>

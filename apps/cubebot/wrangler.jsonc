@@ -1,0 +1,19 @@
+{
+	"$schema": "../../node_modules/wrangler/config-schema.json",
+	"name": "cubebot",
+	"main": "src/index.ts",
+	"build": { "command": "node scripts/draw.mjs", "watch_dir": ["scripts", "src"] },
+	// Match the runtime bundled with the locked Wrangler/Vitest versions.
+	"compatibility_date": "2026-06-19",
+	"compatibility_flags": ["nodejs_compat"],
+	"observability": { "enabled": true, "head_sampling_rate": 1 },
+	"secrets": {
+		"required": ["TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_INFO", "TELEGRAM_WEBHOOK_SECRET_TOKEN"]
+	},
+	"durable_objects": {
+		"bindings": [{ "name": "FAVORITES", "class_name": "Favorites" }]
+	},
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["Favorites"] }],
+	"upload_source_maps": true,
+	"workers_dev": true
+}
