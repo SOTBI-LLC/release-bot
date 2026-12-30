@@ -72,7 +72,10 @@ export function latestStatusChange(history: JiraHistoryEntry[]): JiraStatusChang
 /**
  * Доказывает, что событие описывает актуальный переход задачи в целевой статус: задача та же,
  * проект тот же, она всё ещё в целевом статусе и последняя смена её статуса — это переход
- * из другого статуса, совпадающий с событием по ID записи истории либо по времени и исходному статусу.
+ * из другого статуса, совпадающий с событием. Без ID записи истории событие сопоставляется
+ * по исходному статусу и времени с допуском, причём кандидат во всём интервале должен быть
+ * единственным: два входа из одного статуса за 10 секунд не различить, и автоматическое
+ * согласование такого события не подтверждается.
  */
 export function resolveTransition(
 	issue: JiraIssueSnapshot,
@@ -89,10 +92,15 @@ export function resolveTransition(
 	if (typeof latest === 'string') return { ok: false, reason: latest };
 	if (latest.toStatusId !== JIRA_TARGET_STATUS_ID) return { ok: false, reason: 'not_in_target_status' };
 
-	const matches = event.changelogId
-		? latest.id === event.changelogId
-		: latest.fromStatusId === event.fromStatusId && Math.abs(latest.created - event.transitionedAt) <= TRANSITION_TIME_TOLERANCE_MS;
-	if (!matches) return { ok: false, reason: 'event_not_latest_transition' };
+	if (event.changelogId) {
+		if (latest.id !== event.changelogId) return { ok: false, reason: 'event_not_latest_transition' };
+		return { ok: true, transitionId: latest.id, transitionedAt: latest.created };
+	}
+	const candidates = toStatusChanges(history).filter(
+		(change) => change.fromStatusId === event.fromStatusId && Math.abs(change.created - event.transitionedAt) <= TRANSITION_TIME_TOLERANCE_MS,
+	);
+	if (candidates.length > 1) return { ok: false, reason: 'ambiguous' };
+	if (candidates.length === 0 || candidates[0]!.id !== latest.id) return { ok: false, reason: 'event_not_latest_transition' };
 	return { ok: true, transitionId: latest.id, transitionedAt: latest.created };
 }
 

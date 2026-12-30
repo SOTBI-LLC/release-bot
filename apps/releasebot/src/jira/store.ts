@@ -3,6 +3,9 @@
 // Состояние попытки разнесено по трём таблицам: расписание, итог и карточка Telegram.
 import type { CardPhase, CardPullStatus } from './card';
 
+/** Стадии ожидания: раунд начинается сверкой Jira и списка, затем оценивается CI, затем — финальная сверка. */
+export type WaitStage = 'recheck' | 'evaluate' | 'pre_merge';
+
 export interface AttemptRow {
 	generation: number;
 	transitionId: string | null;
@@ -16,6 +19,9 @@ export interface AttemptRow {
 	nextCheckAt: number | null;
 	scope: string;
 	phase: CardPhase;
+	/** Стадия внутри waiting; для discovering курсор — число уже обойдённых репозиториев. */
+	stage: WaitStage;
+	cursor: number;
 	reason: string | null;
 	note: string | null;
 	failures: number;
@@ -54,13 +60,14 @@ export interface NewAttempt {
 	createdBy: 'webhook' | 'retry';
 }
 
-export interface NewPull {
+// Тип-алиас, а не interface: sql.exec<T> требует индексной сигнатуры Record<string, SqlStorageValue>.
+export type NewPull = {
 	repo: string;
 	number: number;
 	headRef: string;
 	headSha: string;
 	title: string;
-}
+};
 
 type AttemptRecord = {
 	generation: number;
@@ -75,6 +82,8 @@ type AttemptRecord = {
 	phase: string;
 	failures: number;
 	created_by: string;
+	stage: string;
+	cursor: number;
 };
 
 type ResultRecord = {
@@ -90,6 +99,11 @@ type CardRecord = {
 	attempts: number;
 	hash: string | null;
 };
+
+export interface Redelivery {
+	generation: number;
+	outcome: string | null;
+}
 
 export class CoordinatorStore {
 	private readonly sql: SqlStorage;
@@ -108,6 +122,19 @@ export class CoordinatorStore {
 		this.sql.exec('CREATE TABLE IF NOT EXISTS attempt_cards (generation INTEGER PRIMARY KEY, message_id INTEGER, status TEXT NOT NULL, attempts INTEGER NOT NULL, hash TEXT)');
 		this.sql.exec('CREATE TABLE IF NOT EXISTS pulls (generation INTEGER NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, head_ref TEXT NOT NULL, head_sha TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, detail TEXT, intent_at INTEGER, result_at INTEGER, result_code TEXT, PRIMARY KEY (generation, repo, number))');
 		this.sql.exec('CREATE TABLE IF NOT EXISTS repositories (generation INTEGER NOT NULL, repo TEXT NOT NULL, squash_allowed INTEGER NOT NULL, PRIMARY KEY (generation, repo))');
+		this.sql.exec('CREATE TABLE IF NOT EXISTS observed_pulls (generation INTEGER NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, head_ref TEXT NOT NULL, head_sha TEXT NOT NULL, title TEXT NOT NULL, PRIMARY KEY (generation, repo, number))');
+		// Более поздние колонки добавляются в существующие таблицы тем же путём, что и в новые.
+		if (!this.eventColumns().includes('changelog_id')) this.sql.exec('ALTER TABLE events ADD COLUMN changelog_id TEXT');
+		if (!this.attemptColumns().includes('stage')) this.sql.exec("ALTER TABLE attempts ADD COLUMN stage TEXT NOT NULL DEFAULT 'recheck'");
+		if (!this.attemptColumns().includes('cursor')) this.sql.exec('ALTER TABLE attempts ADD COLUMN cursor INTEGER NOT NULL DEFAULT 0');
+	}
+
+	private attemptColumns(): string[] {
+		return this.sql.exec<{ name: string }>('PRAGMA table_info(attempts)').toArray().map((row) => row.name);
+	}
+
+	private eventColumns(): string[] {
+		return this.sql.exec<{ name: string }>('PRAGMA table_info(events)').toArray().map((row) => row.name);
 	}
 
 	state(): { issueId: string; issueKey: string } {
@@ -119,8 +146,21 @@ export class CoordinatorStore {
 	}
 
 	/** Возвращает false, когда событие с таким ключом уже было принято. */
-	insertEvent(key: string, issueId: string, issueKey: string, transitionedAt: number, fromStatusId: string, toStatusId: string, receivedAt: number): boolean {
-		return this.sql.exec('INSERT OR IGNORE INTO events(event_key, issue_id, issue_key, transitioned_at, from_status_id, to_status_id, received_at, generation) VALUES (?, ?, ?, ?, ?, ?, ?, 0)', key, issueId, issueKey, transitionedAt, fromStatusId, toStatusId, receivedAt).rowsWritten > 0;
+	insertEvent(key: string, issueId: string, issueKey: string, transitionedAt: number, fromStatusId: string, toStatusId: string, changelogId: string | null, receivedAt: number): boolean {
+		return this.sql.exec('INSERT OR IGNORE INTO events(event_key, issue_id, issue_key, transitioned_at, from_status_id, to_status_id, changelog_id, received_at, generation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)', key, issueId, issueKey, transitionedAt, fromStatusId, toStatusId, changelogId, receivedAt).rowsWritten > 0;
+	}
+
+	/**
+	 * Повторная доставка того же перехода: та же задача, те же статусы, время в пределах допуска
+	 * либо совпадающий ID записи истории. Время smart value может расходиться на секунды.
+	 */
+	redelivery(issueId: string, fromStatusId: string, toStatusId: string, transitionedAt: number, toleranceMs: number, changelogId: string | null): Redelivery | null {
+		return this.sql
+			.exec<{ generation: number; outcome: string | null }>(
+				'SELECT generation, outcome FROM events WHERE issue_id = ? AND ((from_status_id = ? AND to_status_id = ? AND ABS(transitioned_at - ?) <= ?) OR (? IS NOT NULL AND changelog_id = ?)) LIMIT 1',
+				issueId, fromStatusId, toStatusId, transitionedAt, toleranceMs, changelogId, changelogId,
+			)
+			.toArray()[0];
 	}
 
 	assignEvent(key: string, generation: number): void {
@@ -133,6 +173,11 @@ export class CoordinatorStore {
 
 	latestGeneration(): number {
 		return this.sql.exec<{ generation: number | null }>('SELECT MAX(generation) AS generation FROM attempts').one().generation ?? 0;
+	}
+
+	/** Последняя попытка с подтверждённым переходом: неподтверждённая новая попытка не отменяет кнопки предыдущей. */
+	latestConfirmedGeneration(): number {
+		return this.sql.exec<{ generation: number | null }>('SELECT MAX(generation) AS generation FROM attempts WHERE transition_id IS NOT NULL').one().generation ?? 0;
 	}
 
 	attempt(generation: number): AttemptRow | undefined {
@@ -154,6 +199,8 @@ export class CoordinatorStore {
 			nextCheckAt: record.next_check_at,
 			scope: record.scope,
 			phase: record.phase as CardPhase,
+			stage: (record.stage ?? 'recheck') as WaitStage,
+			cursor: record.cursor ?? 0,
 			reason: result?.reason ?? null,
 			note: result?.note ?? null,
 			failures: record.failures,
@@ -167,8 +214,18 @@ export class CoordinatorStore {
 		};
 	}
 
+	/**
+	 * Попытки, готовые к обработке: время следующей проверки либо (до начала слияний) срок попытки —
+	 * то же условие, по которому планируется alarm, поэтому задержка за пределами срока не мешает истечению.
+	 */
 	activeGenerations(now: number): number[] {
-		return this.sql.exec<{ generation: number }>("SELECT generation FROM attempts WHERE phase IN ('verifying', 'discovering', 'waiting', 'merging') AND next_check_at IS NOT NULL AND next_check_at <= ? ORDER BY generation DESC", now).toArray().map((row) => row.generation);
+		return this.sql
+			.exec<{ generation: number }>(
+				"SELECT generation FROM attempts WHERE phase IN ('verifying', 'discovering', 'waiting', 'merging') AND next_check_at IS NOT NULL AND (CASE WHEN phase = 'merging' THEN next_check_at ELSE MIN(next_check_at, deadline) END) <= ? ORDER BY generation DESC",
+				now,
+			)
+			.toArray()
+			.map((row) => row.generation);
 	}
 
 	/** Все активные попытки независимо от расписания: для немедленной остановки при выключении. */
@@ -177,7 +234,7 @@ export class CoordinatorStore {
 	}
 
 	insertAttempt(attempt: NewAttempt): void {
-		this.sql.exec("INSERT INTO attempts(generation, transition_id, transitioned_at, from_status_id, changelog_id, started_at, deadline, next_check_at, scope, phase, created_by) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, 'verifying', ?)", attempt.generation, attempt.transitionedAt, attempt.fromStatusId, attempt.changelogId, attempt.startedAt, attempt.deadline, attempt.startedAt, attempt.scope, attempt.createdBy);
+		this.sql.exec("INSERT INTO attempts(generation, transition_id, transitioned_at, from_status_id, changelog_id, started_at, deadline, next_check_at, scope, phase, created_by, stage, cursor) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, 'verifying', ?, 'recheck', 0)", attempt.generation, attempt.transitionedAt, attempt.fromStatusId, attempt.changelogId, attempt.startedAt, attempt.deadline, attempt.startedAt, attempt.scope, attempt.createdBy);
 		this.sql.exec('INSERT INTO attempt_results(generation) VALUES (?)', attempt.generation);
 		this.sql.exec("INSERT INTO attempt_cards(generation, message_id, status, attempts) VALUES (?, NULL, 'none', 0)", attempt.generation);
 	}
@@ -189,7 +246,7 @@ export class CoordinatorStore {
 
 	/** Подтверждённый переход: попытка переходит к поиску PR; false — попытка уже отменена. */
 	confirmTransition(generation: number, transitionId: string, transitionedAt: number, now: number): boolean {
-		const confirmed = this.sql.exec("UPDATE attempts SET transition_id = ?, transitioned_at = ?, phase = 'discovering', next_check_at = ?, failures = 0 WHERE generation = ? AND phase = 'verifying'", transitionId, transitionedAt, now, generation).rowsWritten > 0;
+		const confirmed = this.sql.exec("UPDATE attempts SET transition_id = ?, transitioned_at = ?, phase = 'discovering', next_check_at = ?, failures = 0, cursor = 0 WHERE generation = ? AND phase = 'verifying'", transitionId, transitionedAt, now, generation).rowsWritten > 0;
 		if (confirmed) this.sql.exec('INSERT OR IGNORE INTO transitions(transition_id, generation, transitioned_at) VALUES (?, ?, ?)', transitionId, generation, transitionedAt);
 		return confirmed;
 	}
@@ -200,14 +257,20 @@ export class CoordinatorStore {
 
 	/** Снимок группы найден; false — попытка уже отменена, и снимок сохранять нельзя. */
 	startWaiting(generation: number, now: number): boolean {
-		return this.sql.exec("UPDATE attempts SET phase = 'waiting', next_check_at = ?, failures = 0 WHERE generation = ? AND phase = 'discovering'", now, generation).rowsWritten > 0;
+		return this.sql.exec("UPDATE attempts SET phase = 'waiting', next_check_at = ?, failures = 0, cursor = 0 WHERE generation = ? AND phase = 'discovering'", now, generation).rowsWritten > 0;
 	}
 
-	/** Синхронная заявка на начало слияния; false — попытка уже не ждёт (например, отменена). */
-	claimMerging(generation: number, now: number, resumeAt: number): boolean {
-		const claimed = this.sql.exec("UPDATE attempts SET phase = 'merging', next_check_at = ? WHERE generation = ? AND phase = 'waiting'", resumeAt, generation).rowsWritten > 0;
-		if (claimed) this.sql.exec('UPDATE attempt_results SET merges_started_at = ? WHERE generation = ?', now, generation);
-		return claimed;
+	/**
+	 * Начало слияния — одно синхронное действие с первым намерением: фаза merging, время начала
+	 * и намерение по первому PR фиксируются без ожидания между записями, поэтому отменить попытку
+	 * после этого нельзя, а до этого она остаётся ожидающей со сроком и полной сверкой.
+	 */
+	claimFirstMerge(generation: number, repo: string, number: number, now: number, resumeAt: number): boolean {
+		const claimed = this.sql.exec("UPDATE attempts SET phase = 'merging', next_check_at = ?, stage = 'recheck', cursor = 0 WHERE generation = ? AND phase = 'waiting'", resumeAt, generation).rowsWritten > 0;
+		if (!claimed) return false;
+		const intent = this.sql.exec("UPDATE pulls SET status = 'merging', intent_at = ?, detail = NULL WHERE generation = ? AND repo = ? AND number = ? AND status IN ('ready', 'waiting')", now, generation, repo, number).rowsWritten > 0;
+		if (intent) this.sql.exec('UPDATE attempt_results SET merges_started_at = ? WHERE generation = ?', now, generation);
+		return intent;
 	}
 
 	cancelWaiting(generation: number, reason: string, now: number): boolean {
@@ -234,6 +297,11 @@ export class CoordinatorStore {
 		this.sql.exec('UPDATE attempts SET next_check_at = ? WHERE generation = ?', resumeAt, generation);
 	}
 
+	/** Стадия ожидания и курсор внутри неё сохраняются до network-обращений, поэтому работа продолжается после сбоя. */
+	setStage(generation: number, stage: WaitStage, cursor: number): void {
+		this.sql.exec('UPDATE attempts SET stage = ?, cursor = ? WHERE generation = ?', stage, cursor, generation);
+	}
+
 	/** Завершает активную попытку; false — она уже завершена или отменена, итог не перезаписывается. */
 	finish(generation: number, phase: CardPhase, reason: string | null, note: string | null, now: number): boolean {
 		const finished = this.sql.exec("UPDATE attempts SET phase = ?, next_check_at = NULL WHERE generation = ? AND phase IN ('verifying', 'discovering', 'waiting', 'merging')", phase, generation).rowsWritten > 0;
@@ -251,8 +319,9 @@ export class CoordinatorStore {
 		}
 	}
 
-	setPullStatus(generation: number, repo: string, number: number, status: CardPullStatus, detail: string | null): void {
-		this.sql.exec('UPDATE pulls SET status = ?, detail = ? WHERE generation = ? AND repo = ? AND number = ?', status, detail, generation, repo, number);
+	/** Для заблокированного PR сохраняется и код причины: решение по группе принимается после всех чтений. */
+	setPullStatus(generation: number, repo: string, number: number, status: CardPullStatus, detail: string | null, reason: string | null = null): void {
+		this.sql.exec('UPDATE pulls SET status = ?, detail = ?, result_code = ? WHERE generation = ? AND repo = ? AND number = ?', status, detail, reason, generation, repo, number);
 	}
 
 	recordMergeIntent(generation: number, repo: string, number: number, now: number): void {
@@ -269,6 +338,21 @@ export class CoordinatorStore {
 
 	hasMergedPull(generation: number): boolean {
 		return this.sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM pulls WHERE generation = ? AND status = 'merged'", generation).one().count > 0;
+	}
+
+	// Поиск группы: уже прочитанные версии сохраняются, даже когда обход репозиториев прерван.
+	insertObservedPull(generation: number, pull: NewPull): void {
+		this.sql.exec('INSERT OR IGNORE INTO observed_pulls(generation, repo, number, head_ref, head_sha, title) VALUES (?, ?, ?, ?, ?, ?)', generation, pull.repo, pull.number, pull.headRef, pull.headSha, pull.title);
+	}
+
+	observedPulls(generation: number): NewPull[] {
+		return this.sql
+			.exec<NewPull>('SELECT repo, number, head_ref AS headRef, head_sha AS headSha, title FROM observed_pulls WHERE generation = ? ORDER BY repo, number', generation)
+			.toArray();
+	}
+
+	clearDiscovery(generation: number): void {
+		this.sql.exec('DELETE FROM observed_pulls WHERE generation = ?', generation);
 	}
 
 	hasRepositorySettings(generation: number, repo: string): boolean {
@@ -303,6 +387,7 @@ export class CoordinatorStore {
 		const cutoff = generation - keepAttempts;
 		this.sql.exec('DELETE FROM pulls WHERE generation <= ?', cutoff);
 		this.sql.exec('DELETE FROM repositories WHERE generation <= ?', cutoff);
+		this.sql.exec('DELETE FROM observed_pulls WHERE generation <= ?', cutoff);
 		this.sql.exec('DELETE FROM attempt_results WHERE generation <= ?', cutoff);
 		this.sql.exec('DELETE FROM attempt_cards WHERE generation <= ?', cutoff);
 		this.sql.exec('DELETE FROM attempts WHERE generation <= ?', cutoff);

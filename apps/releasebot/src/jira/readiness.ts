@@ -41,9 +41,11 @@ function latestByIdentity<T>(items: T[], identity: (item: T) => string, order: (
 }
 
 /**
- * Оценивает CI проверяемой версии по Check Runs и статусам коммита. Успех подтверждается только
- * завершённым успешным результатом; пустые commit statuses при успешных Actions — норма,
- * а отсутствие любых данных — неизвестное состояние, а не успех.
+ * Оценивает CI проверяемой версии по Check Runs и сводному статусу коммита. Успех подтверждается только
+ * явным успешным результатом (Check Run или статус коммита); `skipped`, `neutral` и `stale` ничего не
+ * доказывают. При наличии контекстов учитывается сводный `state`: он агрегирует все страницы, а
+ * отрицательный результат на непрочитанной странице всё равно блокирует. Пустые commit statuses при
+ * успешных Actions — норма, а отсутствие любых данных — неизвестное состояние, а не успех.
  */
 export function evaluateCi(checkRuns: CheckRun[], combined: CombinedStatus): CiVerdict {
 	const runs = latestByIdentity(
@@ -56,21 +58,24 @@ export function evaluateCi(checkRuns: CheckRun[], combined: CombinedStatus): CiV
 		(status) => status.context,
 		(status) => status.updatedAt || status.id,
 	);
+	const hasContexts = combined.totalCount > 0;
 
 	const failures = [
-		...runs.filter((run) => run.status === 'completed' && run.conclusion !== null && FAILED_CHECK_CONCLUSIONS.has(run.conclusion))
-			.map((run) => `${run.name}: ${run.conclusion}`),
+		...runs.filter((run) => run.status === 'completed' && run.conclusion !== null && FAILED_CHECK_CONCLUSIONS.has(run.conclusion)).map((run) => `${run.name}: ${run.conclusion}`),
 		...statuses.filter((status) => FAILED_STATUS_STATES.has(status.state)).map((status) => `${status.context}: ${status.state}`),
 	];
 	if (failures.length > 0) return { state: 'failed', detail: failures.join(', ') };
+	if (hasContexts && FAILED_STATUS_STATES.has(combined.state)) return { state: 'failed', detail: `сводный статус коммита: ${combined.state}` };
 
 	const running = [
 		...runs.filter((run) => run.status !== 'completed' || run.conclusion === null).map((run) => run.name),
 		...statuses.filter((status) => status.state === 'pending').map((status) => status.context),
 	];
 	if (running.length > 0) return { state: 'running', detail: running.join(', ') };
+	if (hasContexts && combined.state === 'pending') return { state: 'running', detail: 'сводный статус коммита: pending' };
 
-	return runs.length + statuses.length === 0 ? { state: 'unknown' } : { state: 'passed' };
+	const succeeded = runs.some((run) => run.conclusion === 'success') || statuses.some((status) => status.state === 'success');
+	return succeeded ? { state: 'passed' } : { state: 'unknown' };
 }
 
 export interface PullReadinessInput {

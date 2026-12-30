@@ -3,7 +3,8 @@ TELEGRAM_BOT_INFO={"id":123456,"is_bot":true,"first_name":"ReleaseBot","username
 TELEGRAM_WEBHOOK_SECRET_TOKEN=replace-with-random-webhook-secret
 GITHUB_TOKEN=replace-with-github-token
 RELEASEBOT_SHARED_SECRET=replace-with-random-build-secret
-# Автослияние по переходу Jira: выделенный секрет webhook, токен чтения Jira и отдельный токен GitHub.
+# Автослияние по переходу Jira: выделенный секрет webhook, токен чтения Jira и отдельный fine-grained токен GitHub
+# с доступом только к репозиториям списка (Pull requests Read, Checks Read, Commit statuses Read, Contents Write).
 JIRA_WEBHOOK_SECRET=replace-with-random-jira-webhook-secret
 JIRA_API_TOKEN=replace-with-jira-read-only-token
-GITHUB_MERGE_TOKEN=replace-with-github-token-with-merge-permission
+GITHUB_MERGE_TOKEN=replace-with-dedicated-fine-grained-github-token

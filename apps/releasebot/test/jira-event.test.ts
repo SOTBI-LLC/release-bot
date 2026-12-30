@@ -113,4 +113,17 @@ describe('transition resolution on anonymized Jira history', () => {
 		expect(resolveTransition(issue(), ambiguous, transitionEvent({ changelogId: undefined }))).toEqual({ ok: false, reason: 'ambiguous' });
 		expect(resolveTransition(issue(), [], transitionEvent({ changelogId: undefined }))).toEqual({ ok: false, reason: 'no_status_change' });
 	});
+
+	it('requires a single candidate in the whole tolerance window when the history id is unknown', () => {
+		// Выход и повторный вход из того же статуса в пределах десяти секунд: событие без ID записи нельзя отнести к одному из них.
+		const twice = [...HISTORY_AT_FIRST_ENTRY,
+			{ id: '58958', created: FIRST_ENTRY_TIME + 1_000, items: [{ field: 'status', from: '10500', to: '10100' }] },
+			{ id: '58959', created: FIRST_ENTRY_TIME + 2_000, items: [{ field: 'status', from: '10100', to: '10500' }] },
+		];
+		expect(resolveTransition(issue(), twice, transitionEvent({ changelogId: undefined }))).toEqual({ ok: false, reason: 'ambiguous' });
+		expect(resolveTransition(issue(), twice, { ...transitionEvent({ changelogId: undefined }), transitionedAt: FIRST_ENTRY_TIME + 2_000 })).toEqual({ ok: false, reason: 'ambiguous' });
+		// С известным ID записи событие относится к последнему входу, а не к первому.
+		expect(resolveTransition(issue(), twice, transitionEvent({ changelogId: '58959' }))).toEqual({ ok: true, transitionId: '58959', transitionedAt: FIRST_ENTRY_TIME + 2_000 });
+		expect(resolveTransition(issue(), twice, transitionEvent())).toEqual({ ok: false, reason: 'event_not_latest_transition' });
+	});
 });

@@ -66,6 +66,8 @@ const RESULT_TEXT: Record<string, string> = {
 	wrong_phase: 'Действие недоступно на этом этапе',
 	disabled: 'Автослияние выключено',
 	configuration: 'Конфигурация автослияния недоступна',
+	jira_unavailable: 'Jira недоступна: повторите позже',
+	not_confirmed: 'Задача больше не в Ready to PROD либо переход не подтверждён',
 };
 
 export interface MergeCommandResult {

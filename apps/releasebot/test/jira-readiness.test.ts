@@ -37,6 +37,20 @@ describe('CI evaluation for the verified commit', () => {
 		expect(evaluateCi([passed()], { state: 'success', totalCount: 3, statuses })).toEqual({ state: 'failed', detail: 'lint: error' });
 		expect(evaluateCi([passed()], { state: 'success', totalCount: 2, statuses: statuses.slice(0, 2) })).toEqual({ state: 'passed' });
 	});
+
+	it.each(['skipped', 'neutral'])('does not treat conclusion %s as evidence of success', (conclusion) => {
+		expect(evaluateCi([run(1, 'CI', 'completed', conclusion)], empty)).toEqual({ state: 'unknown' });
+		expect(evaluateCi([passed(), run(2, 'CI / optional', 'completed', conclusion)], empty)).toEqual({ state: 'passed' });
+	});
+
+	it('honors the aggregate status when contexts exist, even if the visible page shows only successes', () => {
+		const successes = Array.from({ length: 30 }, (_, index) => status(index + 1, `ctx-${index}`, 'success'));
+		expect(evaluateCi([], { state: 'failure', totalCount: 31, statuses: successes })).toEqual({ state: 'failed', detail: 'сводный статус коммита: failure' });
+		expect(evaluateCi([passed()], { state: 'failure', totalCount: 31, statuses: successes })).toEqual({ state: 'failed', detail: 'сводный статус коммита: failure' });
+		expect(evaluateCi([], { state: 'pending', totalCount: 1, statuses: [] })).toEqual({ state: 'running', detail: 'сводный статус коммита: pending' });
+		// Без контекстов сводный `pending` — не ожидание, а отсутствие данных.
+		expect(evaluateCi([passed()], { ...empty, state: 'pending' })).toEqual({ state: 'passed' });
+	});
 });
 
 describe('pull readiness', () => {

@@ -1,5 +1,7 @@
 // Чтение задачи и истории статусов Jira REST API с доступом только на чтение.
 import { z } from 'zod';
+import type { RequestHooks } from '../github/http';
+import { requirePublicHttpUrl } from '../urlPolicy';
 import { parseTimestamp } from './event';
 import type { JiraHistoryEntry, JiraIssueSnapshot } from './transition';
 
@@ -37,11 +39,21 @@ function authorization(env: JiraEnv): string {
 	return `Bearer ${token}`;
 }
 
-async function requestJson(env: JiraEnv, path: string): Promise<unknown> {
+async function requestJson(env: JiraEnv, path: string, hooks: RequestHooks = {}): Promise<unknown> {
+	if (!env.JIRA_BASE_URL) throw new JiraApiError('jira_not_configured', false);
+	// Адрес Jira приходит из конфигурации, но проверяется перед каждым запросом, а не доверяется слепо.
+	let base: string;
+	try {
+		base = requirePublicHttpUrl(env.JIRA_BASE_URL).toString().replace(/\/+$/, '');
+	} catch {
+		throw new JiraApiError('jira_url_not_allowed', false);
+	}
+	const headers = { Accept: 'application/json', Authorization: authorization(env) };
 	let response: Response;
 	try {
-		response = await fetch(`${env.JIRA_BASE_URL}/rest/api/3${path}`, {
-			headers: { Accept: 'application/json', Authorization: authorization(env) },
+		hooks.onRequest?.();
+		response = await fetch(`${base}/rest/api/3${path}`, {
+			headers,
 			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 		});
 	} catch (error) {
@@ -90,18 +102,20 @@ const ChangelogPageSchema = z.object({
 });
 
 /** Актуальные ID, ключ, проект и статус задачи. */
-export async function fetchIssueSnapshot(env: JiraEnv, issueKey: string): Promise<JiraIssueSnapshot> {
-	const parsed = IssueSchema.safeParse(await requestJson(env, `/issue/${encodeURIComponent(issueKey)}?fields=status,project`));
+export async function fetchIssueSnapshot(env: JiraEnv, issueKey: string, hooks: RequestHooks = {}): Promise<JiraIssueSnapshot> {
+	const parsed = IssueSchema.safeParse(await requestJson(env, `/issue/${encodeURIComponent(issueKey)}?fields=status,project`, hooks));
 	if (!parsed.success) throw new JiraApiError('jira_schema', false);
 	const { id, key, fields } = parsed.data;
 	return { id, key, projectKey: fields.project.key, statusId: fields.status.id, statusName: fields.status.name };
 }
 
 /** Полная история изменений задачи по страницам, от ранних записей к поздним. */
-export async function fetchIssueHistory(env: JiraEnv, issueKey: string): Promise<JiraHistoryEntry[]> {
+export async function fetchIssueHistory(env: JiraEnv, issueKey: string, hooks: RequestHooks = {}): Promise<JiraHistoryEntry[]> {
 	const history: JiraHistoryEntry[] = [];
 	for (let page = 0; page < MAX_PAGES; page++) {
-		const parsed = ChangelogPageSchema.safeParse(await requestJson(env, `/issue/${encodeURIComponent(issueKey)}/changelog?startAt=${page * PAGE_SIZE}&maxResults=${PAGE_SIZE}`));
+		const parsed = ChangelogPageSchema.safeParse(
+			await requestJson(env, `/issue/${encodeURIComponent(issueKey)}/changelog?startAt=${page * PAGE_SIZE}&maxResults=${PAGE_SIZE}`, hooks),
+		);
 		if (!parsed.success) throw new JiraApiError('jira_schema', false);
 		const data = parsed.data;
 		for (const value of data.values) {

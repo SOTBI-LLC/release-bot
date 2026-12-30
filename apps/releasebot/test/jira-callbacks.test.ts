@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getJiraMergeCoordinator } from '../src/storage/client';
 import { callbackData } from '../src/jira/card';
 import { transitionEvent } from './jira-history';
-import { NOW, TIMETABLE, World, nextIssueId, readyTwoPulls } from './jira-world';
+import { NOW, SHA_TT, TIMETABLE, World, nextIssueId, readyTwoPulls } from './jira-world';
 
 const ALLOWED = 393285252;
 const CHAT = '-1001853482448';
@@ -39,7 +39,7 @@ describe('Cancel and Retry buttons', () => {
 	it('ignore strangers and foreign chats without changing the attempt', async () => {
 		const h = setup();
 		readyTwoPulls(h.world);
-		h.world.setChecks(TIMETABLE, 'sha-tt', [['CI / build', 'in_progress']]);
+		h.world.setChecks(TIMETABLE, SHA_TT, [['CI / build', 'in_progress']]);
 		await h.coordinator.accept(h.event());
 		await runDurableObjectAlarm(h.coordinator);
 		const data = callbackData('cancel', h.issueId, 1);
@@ -54,7 +54,7 @@ describe('Cancel and Retry buttons', () => {
 	it('cancel the waiting attempt from its own card', async () => {
 		const h = setup();
 		readyTwoPulls(h.world);
-		h.world.setChecks(TIMETABLE, 'sha-tt', [['CI / build', 'in_progress']]);
+		h.world.setChecks(TIMETABLE, SHA_TT, [['CI / build', 'in_progress']]);
 		await h.coordinator.accept(h.event());
 		await runDurableObjectAlarm(h.coordinator);
 		expect((await press(callbackData('cancel', h.issueId, 1))).status).toBe(204);

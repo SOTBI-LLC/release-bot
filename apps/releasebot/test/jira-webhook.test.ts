@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getJiraMergeCoordinator } from '../src/storage/client';
 import { transitionEvent } from './jira-history';
 import { CHECK_INTERVAL_MS } from '../src/jira/schedule';
-import { NOW, SOTBISRV, TIMETABLE, World, nextIssueId, readyTwoPulls } from './jira-world';
+import { NOW, SHA_TT, SOTBISRV, TIMETABLE, World, nextIssueId, readyTwoPulls } from './jira-world';
 
 const webhook = (secret: string | null, body: unknown) =>
 	exports.default.fetch('https://example.com/jira/webhook', {
@@ -77,19 +77,36 @@ describe('POST /jira/webhook', () => {
 		expect(await response.json()).toEqual({ accepted: false, reason: 'storage_unavailable' });
 		expect(h.world.calls).toHaveLength(0);
 	});
+
+	it('accepts the body exactly as the documented Jira rule sends it and finds the transition by history', async () => {
+		const h = setup();
+		// Smart values подставлены: ID статусов из changelog, время — формат jiraDateTime, ID записи истории правило не передаёт.
+		const event = h.event();
+		const ruleBody = {
+			issueId: event.issueId,
+			issueKey: event.issueKey,
+			projectKey: event.projectKey,
+			fromStatusId: '10100',
+			toStatusId: '10500',
+			transitionedAt: '2026-12-08T16:27:18.571+0300',
+		};
+		expect(await webhook('test-jira-secret', ruleBody).then((response) => response.json())).toEqual({ accepted: true, reason: 'accepted', generation: 1 });
+		await runDurableObjectAlarm(h.coordinator);
+		expect((await h.status()).attempt).toMatchObject({ phase: 'blocked', reason: 'no_pulls', transitionId: '58957', changelogId: null });
+	});
 });
 
 describe('end to end through the webhook', () => {
 	it('merges two pulls of one issue after waiting for CI with a single card and no workflow dispatch', async () => {
 		const h = setup();
 		readyTwoPulls(h.world);
-		h.world.setChecks(TIMETABLE, 'sha-tt', [['CI / build', 'in_progress']]);
+		h.world.setChecks(TIMETABLE, SHA_TT, [['CI / build', 'in_progress']]);
 		expect((await webhook('test-jira-secret', h.event())).status).toBe(202);
 		await runDurableObjectAlarm(h.coordinator);
 		expect((await h.status()).attempt).toMatchObject({ phase: 'waiting', nextCheckAt: NOW + CHECK_INTERVAL_MS });
 		expect(h.world.cardTexts()[0]).toContain('timetable#7 (fix/BH-1942) — ⏳ ожидает');
 		h.advance(CHECK_INTERVAL_MS);
-		h.world.passCi(TIMETABLE, 'sha-tt');
+		h.world.passCi(TIMETABLE, SHA_TT);
 		await runDurableObjectAlarm(h.coordinator);
 		expect((await h.status()).attempt?.phase).toBe('succeeded');
 		expect(h.world.mergeCalls().map((call) => call.path)).toEqual([`/repos/${SOTBISRV}/pulls/12/merge`, `/repos/${TIMETABLE}/pulls/7/merge`]);

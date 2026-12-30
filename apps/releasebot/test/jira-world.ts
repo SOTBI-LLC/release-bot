@@ -3,6 +3,8 @@ import { transitionEvent } from './jira-history';
 
 // Имитация внешних API для тестов автослияния: GitHub, Jira и Telegram отвечают по URL,
 // каждое обращение записывается, чтобы проверять адреса, тела и отсутствие лишних запросов.
+// Форма ответов повторяет реальный API: элемент списка PR не содержит merged, mergeable
+// и mergeable_state — они есть только в ответе на чтение отдельного PR.
 // Управляемые часы в будущем: alarm, запланированный на NOW + 1с, не срабатывает сам до вызова runDurableObjectAlarm.
 export const NOW = Date.parse('2033-05-18T09:00:00+03:00');
 export const ORG = 'SOTBI-LLC';
@@ -19,6 +21,32 @@ export function nextIssueId(): string {
 	issueCounter += 1;
 	return String(issueCounter);
 }
+
+/** Детерминированный SHA в формате Git (40 hex) для читаемых именований в тестах. */
+export function gitSha(seed: string): string {
+	let hash = 0x811c9dc5;
+	for (const char of seed) {
+		hash ^= char.charCodeAt(0);
+		hash = Math.imul(hash, 0x01000193) >>> 0;
+	}
+	let out = '';
+	for (let round = 0; round < 10; round++) {
+		hash = Math.imul(hash ^ (hash >>> 15), 0x2c1b3c6d) >>> 0;
+		out += hash.toString(16).padStart(8, '0');
+	}
+	return out.slice(0, 40);
+}
+
+export const SHA_SRV = gitSha('srv');
+export const SHA_TT = gitSha('tt');
+export const SHA_SRV_2 = gitSha('srv-2');
+export const SHA_TT_2 = gitSha('tt-2');
+export const SHA_TT_9 = gitSha('tt9');
+export const SHA_12 = gitSha('12');
+export const SHA_13 = gitSha('13');
+export const SHA_NEW = gitSha('new');
+/** SHA коммита слияния, который имитация возвращает для PR с данным номером. */
+export const mergeSha = (number: number): string => gitSha(`merge-${number}`);
 
 export interface PullState {
 	number: number;
@@ -43,7 +71,7 @@ export interface Call {
 }
 
 export type MergeMode = 'ok' | 'reject' | 'sha_mismatch' | 'network' | 'network_after_merge';
-export type Outage = '503' | 'network' | '401';
+export type Outage = '503' | 'network' | '401' | '403_rate_limit';
 
 type Check = { id: number; name: string; status: string; conclusion: string | null };
 type Status = { id: number; context: string; state: string; updated_at: string };
@@ -58,22 +86,37 @@ export function jiraTime(timestamp: number): string {
 function outage(kind: Outage): Response {
 	if (kind === 'network') throw new Error('network error: simulated');
 	if (kind === '503') return Response.json({ message: 'Service Unavailable' }, { status: 503, headers: { 'Retry-After': '120' } });
+	if (kind === '403_rate_limit') {
+		return Response.json({ message: 'API rate limit exceeded' }, { status: 403, headers: { 'Retry-After': '200', 'X-RateLimit-Remaining': '0' } });
+	}
 	return Response.json({ message: 'Unauthorized' }, { status: 401 });
 }
 
-function pullJson(repo: string, pull: PullState) {
-	const owner = { full_name: pull.headRepo };
+/** Элемент списка PR: полей merged, mergeable и mergeable_state здесь нет. */
+function pullListItemJson(repo: string, pull: PullState) {
 	return {
 		number: pull.number,
 		title: pull.title,
 		state: pull.state,
 		draft: pull.draft,
-		merged: pull.merged,
-		mergeable: pull.mergeable,
-		mergeable_state: pull.mergeableState,
-		head: { ref: pull.headRef, sha: pull.headSha, repo: pull.headRepo ? owner : null },
+		head: { ref: pull.headRef, sha: pull.headSha, repo: pull.headRepo ? { full_name: pull.headRepo } : null },
 		base: { ref: pull.baseRef, repo: { full_name: repo } },
 	};
+}
+
+/** Отдельный PR: дополнительно вычисленные GitHub поля возможности слияния. */
+function pullDetailJson(repo: string, pull: PullState) {
+	return { ...pullListItemJson(repo, pull), merged: pull.merged, mergeable: pull.mergeable, mergeable_state: pull.mergeableState };
+}
+
+const FAILED_STATUS = new Set(['error', 'failure']);
+
+/** Сводный статус, как его агрегирует GitHub по последнему статусу каждого контекста. */
+function aggregateStatus(statuses: Status[], override: string | null): string {
+	if (override !== null) return override;
+	if (statuses.some((status) => FAILED_STATUS.has(status.state))) return 'failure';
+	if (statuses.length === 0 || statuses.some((status) => status.state === 'pending')) return 'pending';
+	return 'success';
 }
 
 export class World {
@@ -90,7 +133,11 @@ export class World {
 	/** Максимум записей в странице истории независимо от запрошенного maxResults — для проверки пагинации. */
 	historyPageLimit = 100;
 	listPageSize = 100;
+	/** Потолок размера страницы статусов и проверок независимо от per_page — для проверки пагинации. */
+	pageCap: number | null = null;
 	failingListPage: number | null = null;
+	/** Ответ сводного статуса, отличный от агрегата по статусам: для проверки противоречивых ответов. */
+	statusAggregate: string | null = null;
 	jiraOutage: Outage | null = null;
 	githubOutage: Outage | null = null;
 	telegramOutage: 'network' | 'not_modified' | '400' | null = null;
@@ -118,7 +165,7 @@ export class World {
 		return this;
 	}
 
-	addPull(repo: string, overrides: Partial<PullState> & Pick<PullState, 'number' | 'headRef'>, sha = `sha-${overrides.number}`): PullState {
+	addPull(repo: string, overrides: Partial<PullState> & Pick<PullState, 'number' | 'headRef'>, sha = gitSha(String(overrides.number))): PullState {
 		const pull: PullState = {
 			title: `PR ${overrides.number}`,
 			state: 'open',
@@ -175,17 +222,30 @@ export class World {
 		if (rest[0] === 'pulls' && rest[2] === 'merge' && method === 'PUT') return this.merge(repo, Number(rest[1]), body);
 		if (rest[0] === 'pulls' && rest.length === 2) {
 			const pull = this.findPull(repo, Number(rest[1]));
-			return pull ? Response.json(pullJson(repo, pull)) : Response.json({ message: 'Not Found' }, { status: 404 });
+			return pull ? Response.json(pullDetailJson(repo, pull)) : Response.json({ message: 'Not Found' }, { status: 404 });
 		}
 		if (rest[0] === 'commits' && rest[2] === 'check-runs') {
 			const runs = this.checks.get(`${repo}@${rest[1]}`) ?? [];
-			return Response.json({ total_count: runs.length, check_runs: runs });
+			const { items, headers } = this.page(runs, url);
+			return Response.json({ total_count: runs.length, check_runs: items }, { headers });
 		}
 		if (rest[0] === 'commits' && rest[2] === 'status') {
 			const statuses = this.statuses.get(`${repo}@${rest[1]}`) ?? [];
-			return Response.json({ state: statuses.length === 0 ? 'pending' : 'success', total_count: statuses.length, statuses });
+			const { items, headers } = this.page(statuses, url);
+			return Response.json({ state: aggregateStatus(statuses, this.statusAggregate), total_count: statuses.length, statuses: items }, { headers });
 		}
 		return Response.json({ message: 'Not Found' }, { status: 404 });
+	}
+
+	/** Страница массива по per_page/page; при наличии следующей — заголовок Link, как в GitHub. */
+	private page<T>(items: T[], url: URL): { items: T[]; headers: Record<string, string> } {
+		const perPage = this.pageCap ?? Number(url.searchParams.get('per_page') ?? '30');
+		const number = Number(url.searchParams.get('page') ?? '1');
+		const slice = items.slice((number - 1) * perPage, number * perPage);
+		if (number * perPage >= items.length) return { items: slice, headers: {} };
+		const next = new URL(url);
+		next.searchParams.set('page', String(number + 1));
+		return { items: slice, headers: { Link: `<${next.toString()}>; rel="next"` } };
 	}
 
 	private listPulls(repo: string, url: URL): Response {
@@ -199,7 +259,7 @@ export class World {
 			next.searchParams.set('page', String(page + 1));
 			headers.Link = `<${next.toString()}>; rel="next"`;
 		}
-		return Response.json(slice.map((pull) => pullJson(repo, pull)), { headers });
+		return Response.json(slice.map((pull) => pullListItemJson(repo, pull)), { headers });
 	}
 
 	private merge(repo: string, number: number, raw: unknown): Response {
@@ -213,7 +273,7 @@ export class World {
 		pull.merged = true;
 		pull.state = 'closed';
 		if (mode === 'network_after_merge') throw new Error('timeout: simulated');
-		return Response.json({ merged: true, sha: `${pull.headSha}-merge` });
+		return Response.json({ merged: true, sha: mergeSha(number) });
 	}
 
 	private jira(url: URL): Response {
@@ -289,8 +349,8 @@ export class World {
 
 /** Готовая группа из двух PR: CI успешен, GitHub разрешает слияние. */
 export function readyTwoPulls(world: World): void {
-	world.addPull(SOTBISRV, { number: 12, headRef: 'feature/BH-1942' }, 'sha-srv');
-	world.addPull(TIMETABLE, { number: 7, headRef: 'fix/BH-1942' }, 'sha-tt');
-	world.passCi(SOTBISRV, 'sha-srv');
-	world.passCi(TIMETABLE, 'sha-tt');
+	world.addPull(SOTBISRV, { number: 12, headRef: 'feature/BH-1942' }, SHA_SRV);
+	world.addPull(TIMETABLE, { number: 7, headRef: 'fix/BH-1942' }, SHA_TT);
+	world.passCi(SOTBISRV, SHA_SRV);
+	world.passCi(TIMETABLE, SHA_TT);
 }

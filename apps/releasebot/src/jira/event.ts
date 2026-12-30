@@ -55,7 +55,7 @@ export function classifyEvent(event: JiraTransitionEvent): EventVerdict {
 	return 'target';
 }
 
-/** Ключ повторной доставки одного и того же сообщения; не заменяет ID записи истории Jira. */
+/** Точный ключ повтора одного сообщения; повтор с отклонением времени сворачивается в хранилище по допуску. */
 export function eventKey(event: JiraTransitionEvent): string {
 	return [event.issueId, event.transitionedAt, event.fromStatusId, event.toStatusId].join(':');
 }

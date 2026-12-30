@@ -7,15 +7,15 @@ import type { AttemptRow } from '../src/jira/store';
 import { ATTEMPT_TTL_MS, CHECK_INTERVAL_MS } from '../src/jira/schedule';
 import { reachWaiting, setup } from './jira-harness';
 import type { Harness } from './jira-harness';
-import { NOW, SOTBISRV, TIMETABLE, readyTwoPulls } from './jira-world';
+import { NOW, SOTBISRV, SHA_SRV, SHA_TT, TIMETABLE, mergeSha, readyTwoPulls } from './jira-world';
 
 afterEach(() => vi.restoreAllMocks());
 
-const INTERNAL = (instance: JiraMergeCoordinator) => instance as unknown as { startMerging(attempt: AttemptRow): Promise<void> };
+const INTERNAL = (instance: JiraMergeCoordinator) => instance as unknown as { prepareMerge(attempt: AttemptRow): Promise<void> };
 
 function waitingWithCi(h: Harness): void {
 	readyTwoPulls(h.world);
-	h.world.setChecks(TIMETABLE, 'sha-tt', [['CI / build', 'in_progress']]);
+	h.world.setChecks(TIMETABLE, SHA_TT, [['CI / build', 'in_progress']]);
 }
 
 function withMergeToken(h: Harness): void {
@@ -29,13 +29,13 @@ describe('merging', () => {
 		await reachWaiting(h);
 		const status = await h.status();
 		expect(status.attempt).toMatchObject({ phase: 'succeeded', reason: null, mergesStartedAt: NOW });
-		expect(status.pulls.map((pull) => [pull.repo, pull.number, pull.status, pull.resultCode])).toEqual([
-			[SOTBISRV, 12, 'merged', 'sha-srv-merge'],
-			[TIMETABLE, 7, 'merged', 'sha-tt-merge'],
+		expect(status.pulls.map((pull) => [pull.repo, pull.number, pull.status, pull.resultCode, pull.intentAt])).toEqual([
+			[SOTBISRV, 12, 'merged', mergeSha(12), NOW],
+			[TIMETABLE, 7, 'merged', mergeSha(7), NOW],
 		]);
 		expect(h.world.mergeCalls().map((call) => [call.path, call.body])).toEqual([
-			[`/repos/${SOTBISRV}/pulls/12/merge`, { merge_method: 'squash', sha: 'sha-srv' }],
-			[`/repos/${TIMETABLE}/pulls/7/merge`, { merge_method: 'squash', sha: 'sha-tt' }],
+			[`/repos/${SOTBISRV}/pulls/12/merge`, { merge_method: 'squash', sha: SHA_SRV }],
+			[`/repos/${TIMETABLE}/pulls/7/merge`, { merge_method: 'squash', sha: SHA_TT }],
 		]);
 		expect(h.world.messages).toHaveLength(1);
 		expect(h.world.cardTexts()[0]).toContain('✅ Все PR слиты (squash)');
@@ -44,26 +44,26 @@ describe('merging', () => {
 		withMergeToken(h);
 	});
 
-	it('re-reads the pull right before merging: a new commit stops the group without a request', async () => {
+	it('stops the whole group before any request when a new commit appears during the final verification', async () => {
 		const h = setup();
 		waitingWithCi(h);
 		await reachWaiting(h);
-		h.world.passCi(TIMETABLE, 'sha-tt');
+		h.world.passCi(TIMETABLE, SHA_TT);
 		let reads = 0;
 		h.world.onRequest = (call) => {
 			if (!call.path.endsWith('/pulls/12')) return;
 			reads += 1;
-			if (reads === 2) h.world.findPull(SOTBISRV, 12)!.headSha = 'sha-srv-2';
+			if (reads === 2) h.world.findPull(SOTBISRV, 12)!.headSha = 'a'.repeat(39) + '2';
 		};
 		h.advance(CHECK_INTERVAL_MS);
 		await h.alarm();
-		expect((await h.status()).attempt).toMatchObject({ phase: 'failed', reason: 'precondition', note: 'sotbisrv#12: появился новый коммит' });
-		expect((await h.status()).pulls.map((pull) => [pull.status, pull.resultCode])).toEqual([
-			['failed', 'precondition'],
-			['skipped', null],
+		expect((await h.status()).attempt).toMatchObject({ phase: 'blocked', reason: 'group_changed', note: 'sotbisrv#12: появился новый коммит', mergesStartedAt: null });
+		expect((await h.status()).pulls.map((pull) => [pull.status, pull.resultCode, pull.intentAt])).toEqual([
+			['ready', null, null],
+			['ready', null, null],
 		]);
 		expect(h.world.mergeCalls()).toHaveLength(0);
-		expect(h.world.cardTexts()[0]).toContain('Слияние не выполнено');
+		expect(h.world.cardTexts()[0]).toContain('Остановлено до слияний');
 	});
 
 	it('records the intent before the request and confirms a lost answer by reading the pull', async () => {
@@ -75,7 +75,7 @@ describe('merging', () => {
 		expect(status.attempt?.phase).toBe('succeeded');
 		expect(status.pulls.map((pull) => [pull.status, pull.resultCode, pull.intentAt !== null])).toEqual([
 			['merged', 'confirmed_by_read', true],
-			['merged', 'sha-tt-merge', true],
+			['merged', mergeSha(7), true],
 		]);
 		expect(h.world.mergeCalls()).toHaveLength(2);
 		expect(h.world.cardTexts()[0]).toContain('✅ Все PR слиты');
@@ -110,7 +110,7 @@ describe('merging', () => {
 			else if (merged && call.path.endsWith('/pulls/12')) h.world.githubOutage = 'network';
 		};
 		await reachWaiting(h);
-		expect((await h.status()).attempt).toMatchObject({ phase: 'merging', failures: 1, nextCheckAt: NOW + CHECK_INTERVAL_MS });
+		expect((await h.status()).attempt).toMatchObject({ phase: 'merging', failures: 1, nextCheckAt: NOW + CHECK_INTERVAL_MS, mergesStartedAt: NOW });
 		expect((await h.status()).pulls[0]).toMatchObject({ status: 'merging', intentAt: NOW, resultAt: null });
 		h.world.githubOutage = null;
 		h.world.onRequest = null;
@@ -119,7 +119,7 @@ describe('merging', () => {
 		await h.alarm();
 		const status = await h.status();
 		expect(status.attempt?.phase).toBe('succeeded');
-		expect(status.pulls.map((pull) => pull.resultCode)).toEqual(['confirmed_by_read', 'sha-tt-merge']);
+		expect(status.pulls.map((pull) => pull.resultCode)).toEqual(['confirmed_by_read', mergeSha(7)]);
 		expect(h.world.mergeCalls()).toHaveLength(2);
 	});
 
@@ -131,7 +131,7 @@ describe('merging', () => {
 		const status = await h.status();
 		expect(status.attempt).toMatchObject({ phase: 'partial', reason: 'merge_rejected', note: 'timetable#7: GitHub отклонил запрос' });
 		expect(status.pulls.map((pull) => [pull.status, pull.resultCode])).toEqual([
-			['merged', 'sha-srv-merge'],
+			['merged', mergeSha(12)],
 			['failed', 'github_405'],
 		]);
 		const card = h.world.cardTexts()[0]!;
@@ -141,7 +141,7 @@ describe('merging', () => {
 		expect(h.world.workflowDispatches()).toHaveLength(0);
 	});
 
-	it('waits while GitHub recomputes mergeability before the request', async () => {
+	it('waits while GitHub recomputes mergeability before the request, staying cancellable', async () => {
 		const h = setup();
 		readyTwoPulls(h.world);
 		let reads = 0;
@@ -151,7 +151,7 @@ describe('merging', () => {
 			h.world.findPull(SOTBISRV, 12)!.mergeable = reads === 2 ? null : true;
 		};
 		await reachWaiting(h);
-		expect((await h.status()).attempt).toMatchObject({ phase: 'merging', nextCheckAt: NOW + CHECK_INTERVAL_MS });
+		expect((await h.status()).attempt).toMatchObject({ phase: 'waiting', stage: 'recheck', nextCheckAt: NOW + CHECK_INTERVAL_MS, mergesStartedAt: null });
 		expect(h.world.mergeCalls()).toHaveLength(0);
 		h.advance(CHECK_INTERVAL_MS);
 		await h.alarm();
@@ -165,7 +165,7 @@ describe('cancel', () => {
 		const h = setup();
 		waitingWithCi(h);
 		await reachWaiting(h);
-		h.world.passCi(TIMETABLE, 'sha-tt');
+		h.world.passCi(TIMETABLE, SHA_TT);
 		expect(await h.coordinator.cancel({ generation: 1, messageId: h.messageId() })).toEqual({ applied: true, code: 'cancelled', generation: 1 });
 		expect((await h.status()).attempt).toMatchObject({ phase: 'cancelled', reason: 'user', nextCheckAt: null });
 		const before = h.world.calls.length;
@@ -185,26 +185,26 @@ describe('cancel', () => {
 		expect(await h.coordinator.cancel({ generation: 1, messageId: h.messageId() + 1 })).toEqual({ applied: false, code: 'wrong_message' });
 		expect(await h.coordinator.cancel({ generation: 2, messageId: h.messageId() })).toEqual({ applied: false, code: 'stale_generation' });
 		expect((await h.status()).attempt?.phase).toBe('waiting');
-		h.world.passCi(TIMETABLE, 'sha-tt');
+		h.world.passCi(TIMETABLE, SHA_TT);
 		h.advance(CHECK_INTERVAL_MS);
 		await h.alarm();
 		expect((await h.status()).attempt?.phase).toBe('succeeded');
 		expect(await h.coordinator.cancel({ generation: 1, messageId: h.messageId() })).toEqual({ applied: false, code: 'wrong_phase' });
 	});
 
-	it('lets the alarm never claim an attempt that was cancelled during its checks', async () => {
+	it('lets the final verification never claim an attempt that was cancelled during its checks', async () => {
 		const h = setup();
 		waitingWithCi(h);
 		await reachWaiting(h);
-		h.world.passCi(TIMETABLE, 'sha-tt');
+		h.world.passCi(TIMETABLE, SHA_TT);
 		await runInDurableObject(h.coordinator, async (instance) => {
 			const status = await instance.status();
 			expect(status.attempt?.phase).toBe('waiting');
 			expect(await instance.cancel({ generation: 1, messageId: h.messageId() })).toMatchObject({ applied: true });
-			// Документированная гонка: проверка готовности уже прошла, но заявка на слияние приходит после отмены.
-			await INTERNAL(instance).startMerging(status.attempt!);
+			// Документированная гонка: проверка готовности уже прошла, но финальная сверка выполняется после отмены.
+			await INTERNAL(instance).prepareMerge(status.attempt!);
 		});
-		expect((await h.status()).attempt?.phase).toBe('cancelled');
+		expect((await h.status()).attempt).toMatchObject({ phase: 'cancelled', mergesStartedAt: null });
 		expect(h.world.mergeCalls()).toHaveLength(0);
 	});
 });
@@ -240,16 +240,27 @@ describe('retry', () => {
 		expect(await h.coordinator.retry({ generation: 2, messageId: h.messageId() })).toEqual({ applied: false, code: 'wrong_message' });
 	});
 
-	it('does not initiate merging after the issue left the target status', async () => {
+	it('keeps the generation and the card unchanged when Retry is pressed after the issue left the status', async () => {
 		const h = setup();
 		await reachWaiting(h);
 		readyTwoPulls(h.world);
 		h.world.issue.statusId = '3';
-		expect(await h.coordinator.retry({ generation: 1, messageId: h.messageId() })).toMatchObject({ applied: true, generation: 2 });
-		await h.alarm();
-		expect((await h.status()).attempt).toMatchObject({ generation: 2, phase: 'blocked', reason: 'not_confirmed' });
-		expect(h.world.listCalls()).toHaveLength(7);
+		expect(await h.coordinator.retry({ generation: 1, messageId: h.messageId() })).toEqual({ applied: false, code: 'not_confirmed' });
+		expect((await h.status()).generation).toBe(1);
+		expect(h.world.messages).toHaveLength(1);
 		expect(h.world.mergeCalls()).toHaveLength(0);
+	});
+
+	it('keeps the generation unchanged while Jira is unavailable and accepts Retry after recovery', async () => {
+		const h = setup();
+		await reachWaiting(h);
+		readyTwoPulls(h.world);
+		h.world.jiraOutage = '503';
+		expect(await h.coordinator.retry({ generation: 1, messageId: h.messageId() })).toEqual({ applied: false, code: 'jira_unavailable' });
+		expect((await h.status()).generation).toBe(1);
+		expect(h.world.messages).toHaveLength(1);
+		h.world.jiraOutage = null;
+		expect(await h.coordinator.retry({ generation: 1, messageId: h.messageId() })).toMatchObject({ applied: true, generation: 2 });
 	});
 
 	it('is refused for active attempts and partial merges but allowed after an unconfirmed request', async () => {
@@ -323,7 +334,7 @@ describe('disable switch', () => {
 		const h = setup();
 		waitingWithCi(h);
 		await reachWaiting(h);
-		h.world.passCi(TIMETABLE, 'sha-tt');
+		h.world.passCi(TIMETABLE, SHA_TT);
 		await runInDurableObject(h.coordinator, async (instance, state) => {
 			await new JiraMergeCoordinator(state, disabledEnv()).alarm();
 			expect(await new JiraMergeCoordinator(state, disabledEnv()).retry({ generation: 1, messageId: h.messageId() })).toEqual({ applied: false, code: 'disabled' });
@@ -335,7 +346,7 @@ describe('disable switch', () => {
 		expect(h.world.mergeCalls()).toHaveLength(0);
 	});
 
-	it('sends no further merge requests once switched off during merging', async () => {
+	it('sends no merge request when switched off while waiting for GitHub to recompute mergeability', async () => {
 		const h = setup();
 		readyTwoPulls(h.world);
 		let reads = 0;
@@ -345,13 +356,13 @@ describe('disable switch', () => {
 			h.world.findPull(SOTBISRV, 12)!.mergeable = reads === 2 ? null : true;
 		};
 		await reachWaiting(h);
-		expect((await h.status()).attempt?.phase).toBe('merging');
+		expect((await h.status()).attempt?.phase).toBe('waiting');
 		h.world.onRequest = null;
 		h.advance(CHECK_INTERVAL_MS);
 		await runInDurableObject(h.coordinator, async (_instance, state) => {
 			await new JiraMergeCoordinator(state, disabledEnv()).alarm();
 		});
-		expect((await h.status()).attempt).toMatchObject({ phase: 'failed', reason: 'disabled' });
+		expect((await h.status()).attempt).toMatchObject({ phase: 'cancelled', reason: 'disabled', mergesStartedAt: null });
 		expect(h.world.mergeCalls()).toHaveLength(0);
 	});
 });
