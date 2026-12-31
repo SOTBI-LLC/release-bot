@@ -37,9 +37,14 @@ function apiKinds(h: Harness, from: number): string[] {
 		if (url.hostname !== 'api.github.com') return [];
 		if (call.method === 'PUT') return ['merge'];
 		if (url.pathname.endsWith('/pulls')) return ['list'];
+		if (url.pathname.endsWith('/check-runs')) return ['ci:runs'];
+		if (url.pathname.endsWith('/status')) return ['ci:status'];
 		return /\/pulls\/\d+$/.test(url.pathname) ? ['detail'] : ['settings'];
 	});
 }
+
+/** Новый запрос после паузы: сверка Jira, все репозитории, настройки, PR, CI той же версии и сам запрос. */
+const REQUEST_AFTER_PAUSE = ['jira:issue', 'jira:history', ...REPOSITORIES.map(() => 'list'), 'settings', 'detail', 'ci:runs', 'ci:status', 'merge'];
 
 /** Пауза между запросами: sotbisrv#12 слит, а перед запросом по timetable#7 GitHub ещё вычисляет слияние. */
 async function pauseBeforeSecondPull(h: Harness): Promise<void> {
@@ -204,8 +209,8 @@ describe('merging', () => {
 		await h.alarm();
 		expect((await h.status()).attempt).toMatchObject({ phase: 'succeeded' });
 		expect(h.world.mergeCalls()).toHaveLength(2);
-		// Слитый sotbisrv#12 исключается из сверки; новый запрос идёт только после чтения Jira и всех репозиториев.
-		expect(apiKinds(h, before)).toEqual(['jira:issue', 'jira:history', ...REPOSITORIES.map(() => 'list'), 'settings', 'detail', 'merge']);
+		// Слитый sotbisrv#12 исключается из сверки; новый запрос идёт только после чтения Jira, всех репозиториев и CI той же версии.
+		expect(apiKinds(h, before)).toEqual(REQUEST_AFTER_PAUSE);
 	});
 
 	it('withholds the next request when the issue left Ready to PROD during a pause between requests', async () => {
@@ -248,7 +253,7 @@ describe('merging', () => {
 		expect(h.world.mergeCalls()).toHaveLength(2);
 	});
 
-	it('splits the revalidation into budgeted steps and resumes from the saved position without rereading Jira', async () => {
+	it('splits the revalidation into budgeted steps, keeps the listing position and rereads Jira on resume', async () => {
 		const h = setup();
 		await pauseBeforeSecondPull(h);
 		await runInDurableObject(h.coordinator, async (instance) => {
@@ -260,10 +265,123 @@ describe('merging', () => {
 			const before = h.world.calls.length;
 			internal.spent = 0;
 			expect(await internal.revalidateMerge((await instance.status()).attempt!)).toBe('ok');
-			expect(h.world.calls.slice(before).map((call) => call.path)).toEqual(REPOSITORIES.slice(1).map((repo) => `/repos/${repo}/pulls`));
+			// Позиция обхода сохранена, но переход в Jira читается заново даже после секундной паузы.
+			expect(h.world.calls.slice(before).map((call) => call.path)).toEqual([
+				'/rest/api/3/issue/BH-1942',
+				'/rest/api/3/issue/BH-1942/changelog',
+				...REPOSITORIES.slice(1).map((repo) => `/repos/${repo}/pulls`),
+			]);
 			expect((await instance.status()).attempt).toMatchObject({ stage: 'recheck', cursor: 0 });
 			expect(h.world.mergeCalls()).toHaveLength(1);
 		});
+	});
+
+	it('restarts the revalidation from Jira and every repository after a transient failure in the middle of it', async () => {
+		const h = setup();
+		await pauseBeforeSecondPull(h);
+		let failing = true;
+		h.world.onRequest = (call) => {
+			if (failing && call.path.endsWith('/parser1c/pulls')) {
+				failing = false;
+				h.world.githubOutage = '503';
+			}
+		};
+		const before = h.world.calls.length;
+		h.advance(CHECK_INTERVAL_MS);
+		await h.alarm();
+		// Сбой посреди сверки: позиция сброшена, запрос не отправлен, повтор — по Retry-After.
+		expect((await h.status()).attempt).toMatchObject({ phase: 'merging', stage: 'recheck', cursor: 0, failures: 1, nextCheckAt: NOW + CHECK_INTERVAL_MS + 120_000 });
+		expect(h.world.mergeCalls()).toHaveLength(1);
+		expect(apiKinds(h, before)).toEqual(['jira:issue', 'jira:history', 'list', 'list', 'list', 'list']);
+		h.world.onRequest = null;
+		h.world.githubOutage = null;
+		// За время задержки задача покинула Ready to PROD: возобновление с сохранённой позиции пропустило бы сверку Jira.
+		h.world.issue.statusId = '10100';
+		const resumed = h.world.calls.length;
+		h.advance(120_000);
+		await h.alarm();
+		expect(apiKinds(h, resumed)).toEqual(['jira:issue', 'jira:history']);
+		expect((await h.status()).attempt).toMatchObject({ phase: 'partial', reason: 'jira_left_status', note: 'следующий запрос слияния не отправлен' });
+		expect(h.world.mergeCalls()).toHaveLength(1);
+	});
+
+	it('restarts the revalidation when the alarm after a budget hop arrives later than the round stays fresh', async () => {
+		const h = setup();
+		await pauseBeforeSecondPull(h);
+		await runInDurableObject(h.coordinator, async (instance) => {
+			const internal = INTERNAL(instance);
+			internal.spent = SUBREQUEST_BUDGET - 3;
+			expect(await internal.revalidateMerge((await instance.status()).attempt!)).toBe('postponed');
+			expect((await instance.status()).attempt).toMatchObject({ stage: 'recheck', cursor: 1 });
+		});
+		const before = h.world.calls.length;
+		h.advance(CHECK_INTERVAL_MS);
+		await h.alarm();
+		// Alarm опоздал на весь интервал: позиция шага устарела, обход начинается с первого репозитория.
+		expect(apiKinds(h, before)).toEqual(REQUEST_AFTER_PAUSE);
+		expect((await h.status()).attempt).toMatchObject({ phase: 'succeeded', cursor: 0 });
+	});
+
+	it('withholds the next request when CI of the same SHA fails during a pause between requests', async () => {
+		const h = setup();
+		await pauseBeforeSecondPull(h);
+		h.world.setChecks(TIMETABLE, SHA_TT, [['CI / build', 'completed', 'failure']]);
+		h.advance(CHECK_INTERVAL_MS);
+		await h.alarm();
+		expect((await h.status()).attempt).toMatchObject({ phase: 'partial', reason: 'ci_failed', note: 'timetable#7: CI: CI / build: failure' });
+		expect((await h.status()).pulls.map((pull) => [pull.status, pull.resultCode])).toEqual([
+			['merged', mergeSha(12)],
+			['failed', 'ci_failed'],
+		]);
+		expect(h.world.mergeCalls()).toHaveLength(1);
+	});
+
+	it('rechecks CI before every remaining request even without a pause', async () => {
+		const h = setup();
+		readyTwoPulls(h.world);
+		h.world.onRequest = (call) => {
+			// Сразу после запроса по первому PR проверка второго перезапущена и провалена — SHA тот же.
+			if (call.method === 'PUT') h.world.setChecks(TIMETABLE, SHA_TT, [['CI / build', 'completed', 'failure']]);
+		};
+		await reachWaiting(h);
+		expect((await h.status()).attempt).toMatchObject({ phase: 'partial', reason: 'ci_failed' });
+		expect(h.world.mergeCalls()).toHaveLength(1);
+	});
+
+	it('waits while CI of a remaining pull is running again and merges after it passes', async () => {
+		const h = setup();
+		await pauseBeforeSecondPull(h);
+		h.world.setChecks(TIMETABLE, SHA_TT, [['CI / build', 'in_progress']]);
+		h.advance(CHECK_INTERVAL_MS);
+		await h.alarm();
+		expect((await h.status()).attempt).toMatchObject({ phase: 'merging', nextCheckAt: NOW + 2 * CHECK_INTERVAL_MS });
+		expect(h.world.mergeCalls()).toHaveLength(1);
+		h.world.passCi(TIMETABLE, SHA_TT);
+		h.advance(CHECK_INTERVAL_MS);
+		await h.alarm();
+		expect((await h.status()).attempt?.phase).toBe('succeeded');
+		expect(h.world.mergeCalls()).toHaveLength(2);
+	});
+
+	it('marks an unresolved request as unconfirmed when the completion window closes', async () => {
+		const h = setup();
+		readyTwoPulls(h.world);
+		h.world.mergeQueue = ['network_after_merge', 'ok'];
+		h.world.onRequest = (call) => {
+			if (call.method === 'PUT') h.world.githubOutage = 'network';
+		};
+		await reachWaiting(h);
+		expect((await h.status()).pulls[0]).toMatchObject({ status: 'merging', intentAt: NOW });
+		h.advance(2 * ATTEMPT_TTL_MS);
+		await h.alarm();
+		// Ответ потерян, а окно завершения истекло: PR не остаётся «слияние…» — результат не подтверждён.
+		expect((await h.status()).attempt).toMatchObject({ phase: 'failed', reason: 'github_unavailable', note: 'превышено время завершения' });
+		expect((await h.status()).pulls.map((pull) => [pull.status, pull.resultCode])).toEqual([
+			['unconfirmed', 'merge_unconfirmed'],
+			['skipped', null],
+		]);
+		expect(h.world.cardTexts()[0]).toContain('❓ результат не подтверждён');
+		expect(h.world.cardTexts()[0]).toContain('Не подтверждено результатов: 1. Проверьте состояние PR в GitHub.');
 	});
 
 	it('keeps an unresolved merging attempt and its intents when ten newer attempts would be pruned', async () => {
@@ -415,6 +533,31 @@ describe('retry', () => {
 		expect(await h.coordinator.retry({ generation: 1, messageId: h.messageId() })).toMatchObject({ applied: true, generation: 2 });
 	});
 
+	it('stays available on the valid card when a delayed webhook of an older transition created a newer generation', async () => {
+		const h = setup();
+		waitingWithCi(h);
+		await reachWaiting(h);
+		h.world.setChecks(SOTBISRV, SHA_SRV, [['CI / build', 'completed', 'failure']]);
+		h.advance(CHECK_INTERVAL_MS);
+		await h.alarm();
+		expect((await h.status()).attempt).toMatchObject({ generation: 1, phase: 'blocked', reason: 'ci_failed', transitionId: '58957' });
+		// Поздний webhook старого перехода создаёт поколение 2, но Jira его не подтверждает.
+		const older = { ...h.event(), changelogId: '58000', fromStatusId: '3', transitionedAt: h.event().transitionedAt - 3_600_000 };
+		expect(await h.coordinator.accept(older)).toMatchObject({ accepted: true, generation: 2 });
+		await h.alarm();
+		expect((await h.status()).attempt).toMatchObject({ generation: 2, phase: 'blocked', reason: 'not_confirmed', transitionId: null });
+		h.world.passCi(SOTBISRV, SHA_SRV);
+		h.world.passCi(TIMETABLE, SHA_TT);
+		// Действующая карточка не заблокирована: Retry подтверждает её переход и создаёт поколение за последним существующим.
+		expect(await h.coordinator.retry({ generation: 1, messageId: h.world.messages[0]!.message_id })).toEqual({ applied: true, code: 'retry_scheduled', generation: 3 });
+		await h.alarm();
+		expect((await h.status()).attempt).toMatchObject({ generation: 3, phase: 'succeeded', transitionId: '58957' });
+		expect(h.world.mergeCalls()).toHaveLength(2);
+		// Повторное нажатие на ту же карточку попытку не создаёт.
+		expect(await h.coordinator.retry({ generation: 1, messageId: h.world.messages[0]!.message_id })).toMatchObject({ applied: false, code: 'stale_generation' });
+		expect(h.world.messages).toHaveLength(3);
+	});
+
 	it('is refused for active attempts and partial merges but allowed after an unconfirmed request', async () => {
 		const active = setup();
 		waitingWithCi(active);
@@ -549,5 +692,27 @@ describe('disable switch', () => {
 		});
 		expect((await h.status()).attempt).toMatchObject({ phase: 'cancelled', reason: 'disabled', mergesStartedAt: null });
 		expect(h.world.mergeCalls()).toHaveLength(0);
+	});
+
+	it('marks an unresolved request as unconfirmed when switched off before its result was read', async () => {
+		const h = setup();
+		readyTwoPulls(h.world);
+		h.world.mergeQueue = ['network_after_merge', 'ok'];
+		h.world.onRequest = (call) => {
+			if (call.method === 'PUT') h.world.githubOutage = 'network';
+		};
+		await reachWaiting(h);
+		expect((await h.status()).pulls[0]).toMatchObject({ status: 'merging' });
+		h.world.githubOutage = null;
+		h.world.onRequest = null;
+		await runInDurableObject(h.coordinator, async (_instance, state) => {
+			await new JiraMergeCoordinator(state, disabledEnv()).alarm();
+		});
+		expect((await h.status()).attempt).toMatchObject({ phase: 'failed', reason: 'disabled' });
+		expect((await h.status()).pulls.map((pull) => [pull.status, pull.resultCode])).toEqual([
+			['unconfirmed', 'merge_unconfirmed'],
+			['skipped', null],
+		]);
+		expect(h.world.cardTexts()[0]).toContain('Не подтверждено результатов: 1. Проверьте состояние PR в GitHub.');
 	});
 });

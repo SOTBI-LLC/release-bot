@@ -58,6 +58,8 @@ export interface NewAttempt {
 	issueId: string;
 	issueKey: string;
 	generation: number;
+	/** Попытка, с карточки которой нажат Retry; null — попытка создана webhook. */
+	retriedFrom: number | null;
 	transitionedAt: number;
 	fromStatusId: string;
 	changelogId: string | null;
@@ -147,6 +149,7 @@ export class CoordinatorStore {
 		this.sql.exec('UPDATE attempts SET issue_key = COALESCE((SELECT issue_key FROM events WHERE events.generation = attempts.generation LIMIT 1), (SELECT issue_key FROM state WHERE id = 1)) WHERE issue_key IS NULL');
 		if (!this.attemptColumns().includes('history_cursor')) this.sql.exec('ALTER TABLE attempts ADD COLUMN history_cursor TEXT');
 		if (!this.attemptColumns().includes('round_at')) this.sql.exec('ALTER TABLE attempts ADD COLUMN round_at INTEGER');
+		if (!this.attemptColumns().includes('retried_from')) this.sql.exec('ALTER TABLE attempts ADD COLUMN retried_from INTEGER');
 		if (!this.cardColumns().includes('retry_at')) this.sql.exec('ALTER TABLE attempt_cards ADD COLUMN retry_at INTEGER');
 		if (!this.cardColumns().includes('edit_failures')) {
 			this.sql.exec('ALTER TABLE attempt_cards ADD COLUMN edit_failures INTEGER NOT NULL DEFAULT 0');
@@ -264,9 +267,28 @@ export class CoordinatorStore {
 	}
 
 	insertAttempt(attempt: NewAttempt): void {
-		this.sql.exec("INSERT INTO attempts(issue_id, issue_key, generation, transition_id, transitioned_at, from_status_id, changelog_id, started_at, deadline, next_check_at, scope, phase, created_by, stage, cursor) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'verifying', ?, 'recheck', 0)", attempt.issueId, attempt.issueKey, attempt.generation, attempt.transitionedAt, attempt.fromStatusId, attempt.changelogId, attempt.startedAt, attempt.deadline, attempt.startedAt, attempt.scope, attempt.createdBy);
+		this.sql.exec(
+			"INSERT INTO attempts(issue_id, issue_key, generation, retried_from, transition_id, transitioned_at, from_status_id, changelog_id, started_at, deadline, next_check_at, scope, phase, created_by, stage, cursor) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'verifying', ?, 'recheck', 0)",
+			attempt.issueId,
+			attempt.issueKey,
+			attempt.generation,
+			attempt.retriedFrom,
+			attempt.transitionedAt,
+			attempt.fromStatusId,
+			attempt.changelogId,
+			attempt.startedAt,
+			attempt.deadline,
+			attempt.startedAt,
+			attempt.scope,
+			attempt.createdBy,
+		);
 		this.sql.exec('INSERT INTO attempt_results(generation) VALUES (?)', attempt.generation);
 		this.sql.exec("INSERT INTO attempt_cards(generation, message_id, status, attempts) VALUES (?, NULL, 'none', 0)", attempt.generation);
+	}
+
+	/** Попытка, созданная нажатием Retry с карточки данной; null — эту попытку ещё не перезапускали. */
+	retriedFrom(generation: number): number | null {
+		return this.sql.exec<{ generation: number }>('SELECT generation FROM attempts WHERE retried_from = ? ORDER BY generation DESC LIMIT 1', generation).toArray()[0]?.generation ?? null;
 	}
 
 	/** Попытка, к которой относится событие; 0, пока попытка не создана. */
@@ -377,6 +399,14 @@ export class CoordinatorStore {
 
 	skipRemaining(generation: number, detail: string): void {
 		this.sql.exec("UPDATE pulls SET status = 'skipped', detail = ? WHERE generation = ? AND status IN ('pending', 'ready', 'waiting', 'blocked')", detail, generation);
+	}
+
+	/**
+	 * Остановка с отправленным, но неразрешённым запросом: GitHub мог выполнить слияние, поэтому PR
+	 * помечается «результат не подтверждён» (а не «слияние…»), и карточка предупреждает проверить GitHub.
+	 */
+	markUnconfirmedMerges(generation: number, now: number): void {
+		this.sql.exec("UPDATE pulls SET status = 'unconfirmed', result_at = ?, result_code = 'merge_unconfirmed' WHERE generation = ? AND status = 'merging'", now, generation);
 	}
 
 	hasMergedPull(generation: number): boolean {
