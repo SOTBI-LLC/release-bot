@@ -608,6 +608,35 @@ describe('final verification before the first merge request', () => {
 });
 
 describe('subrequest budget', () => {
+	it('resumes a 50-repository scan and fully paginated CI without claiming an unsent merge', async () => {
+		const h = setup();
+		readyTwoPulls(h.world);
+		const repositories = [...REPOSITORIES, ...Array.from({ length: 43 }, (_, i) => `org/repo-${i}`)];
+		const config = { ...env, JIRA_MERGE_REPOSITORIES: repositories.join(',') } as Env;
+		h.world.pageCap = 1;
+		h.world.setChecks(TIMETABLE, SHA_TT, Array.from({ length: 20 }, (_, i) => [`CI / test-${i}`, 'completed', 'success']));
+		h.world.statuses.set(`${TIMETABLE}@${SHA_TT}`, Array.from({ length: 20 }, (_, id) => ({
+			id, context: `check-${id}`, state: 'success', updated_at: new Date(NOW).toISOString(),
+		})));
+
+		await runInDurableObject(h.coordinator, async (_, state) => {
+			await new JiraMergeCoordinator(state, config).accept(h.event());
+			for (let round = 0; round < 12; round++) {
+				h.advance(1_000);
+				const before = h.world.calls.length;
+				const coordinator = new JiraMergeCoordinator(state, config);
+				await coordinator.alarm();
+				expect(h.world.calls.length - before).toBeLessThanOrEqual(50);
+				const status = await coordinator.status();
+				expect(status.pulls.filter((row) => row.intentAt !== null)).toHaveLength(h.world.mergeCalls().length);
+				if (status.attempt?.phase === 'succeeded') break;
+			}
+		});
+		expect((await h.status()).attempt?.phase).toBe('succeeded');
+		expect(h.world.mergeCalls()).toHaveLength(2);
+		expect(h.world.listCalls().some((call) => call.path === '/repos/org/repo-42/pulls')).toBe(true);
+	});
+
 	it('keeps every alarm within the Free-plan budget for seven ready pulls and merges them all', async () => {
 		const h = setup();
 		for (const [index, repo] of REPOSITORIES.entries()) {

@@ -1,6 +1,6 @@
 // Одна карточка на попытку в чате релизов: задача, ссылки и состояние PR, причина остановки
 // или время следующей проверки. Рендеринг чистый, без Telegram API, чтобы сверять его тестами.
-export type CardPhase = 'verifying' | 'discovering' | 'waiting' | 'merging' | 'succeeded' | 'partial' | 'failed' | 'blocked' | 'cancelled' | 'expired';
+export type CardPhase = 'verifying' | 'discovering' | 'waiting' | 'merging' | 'succeeded' | 'partial' | 'failed' | 'unconfirmed' | 'blocked' | 'cancelled' | 'expired';
 
 export type CardPullStatus = 'pending' | 'ready' | 'waiting' | 'blocked' | 'merging' | 'merged' | 'failed' | 'unconfirmed' | 'skipped';
 
@@ -128,6 +128,8 @@ function header(view: CardView): string {
 			return '✅ Все PR слиты (squash). Выкладка — вручную через уведомления о сборке.';
 		case 'partial':
 			return '⚠️ Слияние выполнено частично. Остальные PR и дальнейшие действия — вручную.';
+		case 'unconfirmed':
+			return '❓ Результат слияния не подтверждён. Проверьте GitHub вручную.';
 		case 'failed':
 			return '❌ Слияние не выполнено.';
 		case 'blocked':
@@ -141,11 +143,12 @@ function header(view: CardView): string {
 
 function footer(view: CardView): string[] {
 	const lines: string[] = [];
-	if (view.phase === 'blocked' || view.phase === 'cancelled' || view.phase === 'failed' || view.phase === 'partial') {
+	const stopped = view.phase === 'partial' || view.phase === 'failed' || view.phase === 'unconfirmed';
+	if (view.phase === 'blocked' || view.phase === 'cancelled' || stopped) {
 		const reason = reasonText(view.reason);
 		if (reason) lines.push(`Причина: ${reason}${view.note ? `. ${clip(view.note, MAX_NOTE_LENGTH)}` : ''}`);
 	}
-	if (view.phase === 'partial' || view.phase === 'failed') {
+	if (stopped) {
 		const merged = view.pulls.filter((pull) => pull.status === 'merged').length;
 		const unconfirmed = view.pulls.filter((pull) => pull.status === 'unconfirmed').length;
 		lines.push(`Подтверждено слияний: ${merged} из ${view.pulls.length}.`);

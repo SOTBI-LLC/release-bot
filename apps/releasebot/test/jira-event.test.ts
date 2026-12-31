@@ -114,6 +114,17 @@ describe('transition resolution on anonymized Jira history', () => {
 		expect(resolveTransition(issue(), [], transitionEvent({ changelogId: undefined }))).toEqual({ ok: false, reason: 'no_status_change' });
 	});
 
+	it('ignores nearby transitions from the same status to another destination without a history id', () => {
+		const history = [
+			{ id: '58955', created: FIRST_ENTRY_TIME - 2_000, items: [{ field: 'status', from: '10100', to: '3' }] },
+			{ id: '58956', created: FIRST_ENTRY_TIME - 1_000, items: [{ field: 'status', from: '3', to: '10100' }] },
+			HISTORY_AT_FIRST_ENTRY.at(-1)!,
+		];
+		expect(resolveTransition(issue(), history, transitionEvent({ changelogId: undefined }))).toEqual({
+			ok: true, transitionId: '58957', transitionedAt: FIRST_ENTRY_TIME,
+		});
+	});
+
 	it('requires a single candidate in the whole tolerance window when the history id is unknown', () => {
 		// Выход и повторный вход из того же статуса в пределах десяти секунд: событие без ID записи нельзя отнести к одному из них.
 		const twice = [...HISTORY_AT_FIRST_ENTRY,

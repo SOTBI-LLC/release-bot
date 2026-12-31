@@ -1,6 +1,6 @@
 // Общий доступ к GitHub REST API для автослияния по Jira. Токен отдельный от запуска workflow,
 // а общие ошибки классифицируются без тел ответов, чтобы не попадали в журнал секреты и чужой текст.
-import { requirePublicHttpUrl } from '../urlPolicy';
+import { fetchPublicHttp, UrlPolicyError } from '../urlPolicy';
 
 export const GITHUB_USER_AGENT = 'releasebot/0.0.1';
 export const GITHUB_API_VERSION = '2022-11-28';
@@ -65,17 +65,9 @@ export async function githubRequest(
 ): Promise<Response> {
 	if (!token) throw new GithubApiError({ kind: 'permanent', code: 'github_token_missing', status: null });
 	const method = init.method ?? 'GET';
-	// Адрес API приходит из конфигурации, но проверяется перед каждым запросом, а не доверяется слепо.
-	let base: string;
-	try {
-		base = requirePublicHttpUrl(env.GITHUB_API_BASE_URL).toString().replace(/\/+$/, '');
-	} catch {
-		throw new GithubApiError({ kind: 'permanent', code: 'github_url_not_allowed', status: null });
-	}
 	let response: Response;
-	hooks.onRequest?.();
 	try {
-		response = await fetch(`${base}${path}`, {
+		response = await fetchPublicHttp(env.GITHUB_API_BASE_URL, path, {
 			method,
 			headers: {
 				Accept: 'application/vnd.github+json',
@@ -86,8 +78,10 @@ export async function githubRequest(
 			},
 			body: init.body === undefined ? undefined : JSON.stringify(init.body),
 			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-		});
-	} catch {
+		}, hooks.onRequest);
+	} catch (error) {
+		if (error instanceof RequestBudgetExceeded) throw error;
+		if (error instanceof UrlPolicyError) throw new GithubApiError({ kind: 'permanent', code: 'github_url_not_allowed', status: null });
 		throw new GithubApiError({ kind: 'transient', code: 'github_network', retryAfterMs: null });
 	}
 	if (isRateLimited(response) || response.status >= 500) {

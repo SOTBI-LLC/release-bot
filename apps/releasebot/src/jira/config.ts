@@ -13,8 +13,9 @@ export const MAX_GROUP_PULLS = 10;
 // продолжается со следующего срабатывания, которое приходит через секунду. Запас сверх бюджета —
 // на страницы пагинации, которые заранее не сосчитать.
 export const SUBREQUEST_BUDGET = 40;
-// До четырёх дополнительных страниц и резерв для заключительных обновлений карточек.
-export const MAX_API_REQUESTS = SUBREQUEST_BUDGET + 4;
+// На свежем alarm помещаются Jira (2), настройки и PR (2), по 20 страниц обоих API CI и PUT.
+// Ещё пять запросов остаётся для Telegram.
+export const MAX_API_REQUESTS = SUBREQUEST_BUDGET + 5;
 export const MAX_EXTERNAL_REQUESTS = 50;
 
 const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;

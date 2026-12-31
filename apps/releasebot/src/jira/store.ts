@@ -401,18 +401,6 @@ export class CoordinatorStore {
 		this.sql.exec("UPDATE pulls SET status = 'skipped', detail = ? WHERE generation = ? AND status IN ('pending', 'ready', 'waiting', 'blocked')", detail, generation);
 	}
 
-	/**
-	 * Остановка с отправленным, но неразрешённым запросом: GitHub мог выполнить слияние, поэтому PR
-	 * помечается «результат не подтверждён» (а не «слияние…»), и карточка предупреждает проверить GitHub.
-	 */
-	markUnconfirmedMerges(generation: number, now: number): void {
-		this.sql.exec("UPDATE pulls SET status = 'unconfirmed', result_at = ?, result_code = 'merge_unconfirmed' WHERE generation = ? AND status = 'merging'", now, generation);
-	}
-
-	hasMergedPull(generation: number): boolean {
-		return this.sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM pulls WHERE generation = ? AND status = 'merged'", generation).one().count > 0;
-	}
-
 	// Поиск группы: уже прочитанные версии сохраняются, даже когда обход репозиториев прерван.
 	insertObservedPull(generation: number, pull: NewPull): void {
 		this.sql.exec('INSERT OR IGNORE INTO observed_pulls(generation, repo, number, head_ref, head_sha, title) VALUES (?, ?, ?, ?, ?, ?)', generation, pull.repo, pull.number, pull.headRef, pull.headSha, pull.title);

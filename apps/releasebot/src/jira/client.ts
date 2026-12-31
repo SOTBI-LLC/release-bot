@@ -1,7 +1,7 @@
 // Чтение задачи и истории статусов Jira REST API с доступом только на чтение.
 import { z } from 'zod';
-import type { RequestHooks } from '../github/http';
-import { requirePublicHttpUrl } from '../urlPolicy';
+import { RequestBudgetExceeded, type RequestHooks } from '../github/http';
+import { fetchPublicHttp, UrlPolicyError } from '../urlPolicy';
 import { parseTimestamp } from './event';
 import type { JiraHistoryEntry, JiraIssueSnapshot } from './transition';
 
@@ -42,23 +42,16 @@ function authorization(env: JiraEnv): string {
 
 async function requestJson(env: JiraEnv, path: string, hooks: RequestHooks = {}): Promise<unknown> {
 	if (!env.JIRA_BASE_URL) throw new JiraApiError('jira_not_configured', false);
-	// Адрес Jira приходит из конфигурации, но проверяется перед каждым запросом, а не доверяется слепо.
-	let base: string;
-	try {
-		base = requirePublicHttpUrl(env.JIRA_BASE_URL).toString().replace(/\/+$/, '');
-	} catch {
-		throw new JiraApiError('jira_url_not_allowed', false);
-	}
 	const headers = { Accept: 'application/json', Authorization: authorization(env) };
 	let response: Response;
-	hooks.onRequest?.();
 	try {
-		response = await fetch(`${base}/rest/api/3${path}`, {
+		response = await fetchPublicHttp(env.JIRA_BASE_URL, `/rest/api/3${path}`, {
 			headers,
 			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-		});
+		}, hooks.onRequest);
 	} catch (error) {
-		if (error instanceof JiraApiError) throw error;
+		if (error instanceof RequestBudgetExceeded) throw error;
+		if (error instanceof UrlPolicyError) throw new JiraApiError('jira_url_not_allowed', false);
 		throw new JiraApiError('jira_network', true);
 	}
 	if (!response.ok) {

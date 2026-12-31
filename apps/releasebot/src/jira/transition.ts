@@ -89,7 +89,10 @@ export function resolveTransition(
 		return { ok: true, transitionId: latest.id, transitionedAt: latest.created };
 	}
 	const candidates = toStatusChanges(history).filter(
-		(change) => change.fromStatusId === event.fromStatusId && Math.abs(change.created - event.transitionedAt) <= TRANSITION_TIME_TOLERANCE_MS,
+		(change) =>
+			change.toStatusId === JIRA_TARGET_STATUS_ID &&
+			change.fromStatusId === event.fromStatusId &&
+			Math.abs(change.created - event.transitionedAt) <= TRANSITION_TIME_TOLERANCE_MS,
 	);
 	if (candidates.length > 1) return { ok: false, reason: 'ambiguous' };
 	if (candidates.length === 0 || candidates[0]!.id !== latest.id) return { ok: false, reason: 'event_not_latest_transition' };
