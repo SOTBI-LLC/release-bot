@@ -4,7 +4,7 @@ export const JIRA_PROJECT_KEY = 'BH';
 export const JIRA_TARGET_STATUS_ID = '10500';
 export const JIRA_BASE_BRANCH = 'master';
 
-// Верхняя граница размера группы: одна попытка сливает не больше这么多 PR. Это ограничение
+// Верхняя граница размера группы: одна попытка сливает не больше десяти PR. Это ограничение
 // реализации (в спецификации его нет), оно связано с бюджетом запросов и читаемостью карточки.
 export const MAX_GROUP_PULLS = 10;
 
@@ -13,6 +13,9 @@ export const MAX_GROUP_PULLS = 10;
 // продолжается со следующего срабатывания, которое приходит через секунду. Запас сверх бюджета —
 // на страницы пагинации, которые заранее не сосчитать.
 export const SUBREQUEST_BUDGET = 40;
+// До четырёх дополнительных страниц и резерв для заключительных обновлений карточек.
+export const MAX_API_REQUESTS = SUBREQUEST_BUDGET + 4;
+export const MAX_EXTERNAL_REQUESTS = 50;
 
 const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const MAX_REPOSITORIES = 50;

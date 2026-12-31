@@ -5,10 +5,12 @@
 //
 // До первого запроса слияния попытка остаётся ожидающей: её можно отменить, действует часовой срок
 // и перед первым запросом выполняется полная сверка (Jira, состав группы, настройки, состояние PR).
-// Фаза merging начинается только вместе с первым намерением и после этого не отменяется.
+// Фаза merging начинается только вместе с первым намерением и после этого не отменяется; новый запрос
+// после паузы снова сверяет переход в Jira и состав группы, а намерение каждого запроса записывается до отправки.
 import { DurableObject } from 'cloudflare:workers';
 import type { Env } from '../env';
-import { githubFailure } from '../github/http';
+import { githubFailure, RequestBudgetExceeded } from '../github/http';
+import type { GithubFailure } from '../github/http';
 import {
 	getCombinedStatus,
 	getPullRequest,
@@ -29,6 +31,8 @@ import {
 	JIRA_TARGET_STATUS_ID,
 	JiraMergeConfigError,
 	MAX_GROUP_PULLS,
+	MAX_API_REQUESTS,
+	MAX_EXTERNAL_REQUESTS,
 	SUBREQUEST_BUDGET,
 	isJiraMergeEnabled,
 	parseRepositories,
@@ -51,6 +55,11 @@ const KEEP_ATTEMPTS = 10;
 const EVENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 /** Карточку доставляют не более двух раз за попытку и повторяют только при повторяемых ошибках. */
 const MAX_CARD_ATTEMPTS = 2;
+/**
+ * Повторяемый сбой редактирования откладывается на alarm с растущей задержкой, иначе завершённая
+ * попытка осталась бы со старой карточкой (и кнопкой Cancel вместо Retry). После последней задержки карточка считается недоставленной.
+ */
+const CARD_RETRY_DELAYS_MS = [5_000, 30_000, 120_000];
 /** После первого запроса слияния срок ожидания уже не действует; завершение ограничено двумя часами от начала. */
 const MERGE_COMPLETION_MS = 2 * ATTEMPT_TTL_MS;
 const ALARM_GRANULARITY_MS = 1000;
@@ -94,7 +103,18 @@ export interface CoordinatorStatus {
 	pulls: PullRow[];
 }
 
-type StopReason = 'disabled' | 'precondition' | 'merge_rejected' | 'merge_unconfirmed' | 'github_error' | 'github_unavailable';
+type StopReason =
+	| 'disabled'
+	| 'precondition'
+	| 'merge_rejected'
+	| 'merge_unconfirmed'
+	| 'github_error'
+	| 'github_unavailable'
+	| 'jira_unavailable'
+	| 'jira_left_status'
+	| 'not_confirmed'
+	| 'group_changed'
+	| 'scope_changed';
 
 type JiraRead = { ok: true; issue: JiraIssueSnapshot; history: JiraHistoryEntry[] } | { ok: false };
 
@@ -121,6 +141,15 @@ function toNewPull(pull: PullSummary): NewPull {
 	return { repo: pull.repo, number: pull.number, headRef: pull.headRef, headSha: pull.headSha, title: pull.title };
 }
 
+/** Заметка о первом расхождении свежего списка репозитория с ожидаемой частью группы; null — расхождений нет. */
+function groupChange(issueKey: string, listed: PullSummary[], expected: SnapshotPull[]): string | null {
+	const changes = compareSnapshots(expected, selectGroupPulls(listed, issueKey).map(toSnapshot));
+	return changes.length > 0 ? `${pullReference(changes[0]!)}: ${changes[0]!.detail}` : null;
+}
+
+/** Новое сообщение карточки при остановке между запросами: согласование или группа изменились, пока была пауза. */
+const REQUEST_WITHHELD_NOTE = 'следующий запрос слияния не отправлен';
+
 function attemptReason(row: PullRow): StopReason {
 	if (row.status === 'unconfirmed') return 'merge_unconfirmed';
 	if (row.resultCode === 'precondition' || row.resultCode === 'github_error') return row.resultCode;
@@ -144,10 +173,11 @@ function preconditionVerdict(pull: PullDetail, headSha: string, squashAllowed: b
 export class JiraMergeCoordinator extends DurableObject<Env> {
 	private readonly store: CoordinatorStore;
 	private cardChain: Promise<void> = Promise.resolve();
-	/** Исходящие запросы с начала обработки одной попытки: работа делится по бюджету подзапросов. */
+	/** Исходящие запросы с начала одного alarm: работа делится по бюджету подзапросов. */
 	private spent = 0;
 	private readonly hooks = {
 		onRequest: () => {
+			if (this.spent >= MAX_API_REQUESTS) throw new RequestBudgetExceeded();
 			this.spent += 1;
 		},
 	};
@@ -178,6 +208,8 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 		this.store.setIssue(event.issueId, event.issueKey);
 		this.store.insertAttempt({
 			generation,
+			issueId: event.issueId,
+			issueKey: event.issueKey,
 			transitionedAt: event.transitionedAt,
 			fromStatusId: event.fromStatusId,
 			changelogId,
@@ -213,7 +245,6 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 	 * статус или Jira недоступна, поколение и карточка остаются прежними.
 	 */
 	async retry(press: MergePress): Promise<MergePressResult> {
-		this.spent = 0;
 		const attempt = this.store.attempt(press.generation);
 		if (!attempt || attempt.generation !== this.store.latestGeneration()) return { applied: false, code: 'stale_generation' };
 		if (attempt.cardMessageId === null || attempt.cardMessageId !== press.messageId) return { applied: false, code: 'wrong_message' };
@@ -222,21 +253,27 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 		const repositories = this.repositories();
 		if (repositories === null) return { applied: false, code: 'configuration' };
 
-		if (attempt.transitionId !== null) {
-			const check = await this.confirmCurrent(attempt);
-			if (check.code === 'unavailable' || check.code === 'transient') return { applied: false, code: 'jira_unavailable' };
-			if (check.code === 'left') return { applied: false, code: 'not_confirmed' };
-			// После сетевого вызова кнопка могла устареть: повторная проверка до записи нового поколения.
-			const again = this.store.attempt(attempt.generation);
-			if (!again || again.generation !== this.store.latestGeneration() || !this.retryable(again) || again.cardMessageId !== press.messageId) {
-				return { applied: false, code: 'stale_generation' };
-			}
+		// У RPC отдельный бюджет. Retry может выполняться одновременно с alarm.
+		let requests = 0;
+		const check = await this.confirmCurrent(attempt, {
+			onRequest: () => {
+				if (++requests > MAX_API_REQUESTS) throw new RequestBudgetExceeded();
+			},
+		});
+		if (check.code === 'unavailable' || check.code === 'transient') return { applied: false, code: 'jira_unavailable' };
+		if (check.code === 'left') return { applied: false, code: 'not_confirmed' };
+		// После сетевого вызова кнопка могла устареть.
+		const again = this.store.attempt(attempt.generation);
+		if (!again || again.generation !== this.store.latestGeneration() || !this.retryable(again) || again.cardMessageId !== press.messageId) {
+			return { applied: false, code: 'stale_generation' };
 		}
 
 		const now = Date.now();
 		const generation = attempt.generation + 1;
 		this.store.insertAttempt({
 			generation,
+			issueId: attempt.issueId,
+			issueKey: attempt.issueKey,
 			transitionedAt: attempt.transitionedAt,
 			fromStatusId: attempt.fromStatusId,
 			// Известный ID записи истории передаётся как changelogId: новая попытка подтвердит тот же переход.
@@ -265,20 +302,40 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 	}
 
 	async alarm(): Promise<void> {
+		this.spent = 0;
+		try {
+			await this.runAlarm();
+		} finally {
+			this.spent = 0;
+		}
+	}
+
+	private async runAlarm(): Promise<void> {
+		const now = Date.now();
 		if (!isJiraMergeEnabled(this.env.JIRA_MERGE_ENABLED)) {
 			await this.stopDisabled();
 		} else {
-			const now = Date.now();
 			for (const generation of this.store.activeGenerations(now)) {
+				if (!this.hasBudget(3)) break;
 				try {
 					await this.process(generation, now);
 				} catch (error) {
+					if (error instanceof RequestBudgetExceeded) {
+						const current = this.store.attempt(generation);
+						if (current) await this.pause(current);
+						break;
+					}
 					// Неожиданный сбой не должен глушить попытку: логируем код и переносим проверку.
 					console.error('jira merge: attempt processing failed', { generation, code: error instanceof Error ? error.name : 'unknown' });
 					const attempt = this.store.attempt(generation);
 					if (attempt) await this.postpone(attempt, null, attempt.failures + 1);
 				}
 			}
+		}
+		// Отложенная доставка карточек выполняется независимо от попыток — в том числе уже завершённых.
+		for (const generation of this.store.dueCards(now)) {
+			if (!this.hasBudget(1)) break;
+			await this.syncCard(generation);
 		}
 		await this.scheduleAlarm();
 	}
@@ -312,7 +369,6 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 	private async process(generation: number, now: number): Promise<void> {
 		const attempt = this.store.attempt(generation);
 		if (!attempt) return;
-		this.spent = 0;
 		// Точка возобновления: если обработчик оборвётся во время обращений к API, проверка повторится.
 		this.store.touch(generation, now + CHECK_INTERVAL_MS);
 		switch (attempt.phase) {
@@ -321,6 +377,12 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 			case 'discovering':
 				return this.discover(attempt);
 			case 'waiting':
+				// После задержки или перезапуска устаревший раунд нельзя продолжать с середины.
+				if (attempt.roundAt === null || now - attempt.roundAt >= CHECK_INTERVAL_MS) {
+					this.store.setRound(generation, now);
+					this.store.setStage(generation, 'recheck', 0);
+					return this.recheck(this.store.attempt(generation)!);
+				}
 				switch (attempt.stage) {
 					case 'recheck':
 						return this.recheck(attempt);
@@ -341,6 +403,7 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 	private async stopDisabled(): Promise<void> {
 		const now = Date.now();
 		for (const generation of this.store.allActiveGenerations()) {
+			if (!this.hasBudget(1)) break;
 			const attempt = this.store.attempt(generation);
 			if (!attempt) continue;
 			if (PRE_MERGE_PHASES.has(attempt.phase)) {
@@ -404,16 +467,19 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 		for (let index = attempt.cursor; index < repositories.length; index++) {
 			if (!this.hasBudget(1)) return this.hop(attempt, index);
 			const repo = repositories[index]!;
-			let listed: PullSummary[];
 			try {
-				listed = await listOpenPullRequestsToMaster(this.env, this.githubToken(), repo, this.hooks);
+				const listed = await listOpenPullRequestsToMaster(this.env, this.githubToken(), repo, this.hooks, (page) => {
+					for (const pull of selectGroupPulls(page, attempt.issueKey)) this.store.insertObservedPull(attempt.generation, toNewPull(pull));
+				});
+				const observed = this.store.observedPulls(attempt.generation).filter((pull) => sameRepo(pull.repo, repo));
+				const changed = groupChange(attempt.issueKey, listed, observed);
+				if (changed) return this.block(attempt, 'group_changed', changed, Date.now());
 			} catch (error) {
 				const failure = githubFailure(error);
 				console.warn('jira merge: pull list failed', { generation: attempt.generation, repo, code: failure.code, transient: failure.kind === 'transient' });
 				if (failure.kind === 'transient') return this.postpone(attempt, failure.retryAfterMs, attempt.failures + 1);
 				return this.block(attempt, 'search_incomplete', `${repo}: чтение недоступно`, Date.now());
 			}
-			for (const pull of selectGroupPulls(listed, attempt.issueKey)) this.store.insertObservedPull(attempt.generation, toNewPull(pull));
 			this.store.setStage(attempt.generation, attempt.stage, index + 1);
 		}
 
@@ -426,6 +492,7 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 		}
 		this.store.insertPulls(attempt.generation, group);
 		this.store.clearDiscovery(attempt.generation);
+		this.store.setRound(attempt.generation, Date.now());
 		this.store.setStage(attempt.generation, 'evaluate', 0);
 		await this.syncCard(attempt.generation);
 		const waiting = this.store.attempt(attempt.generation);
@@ -438,7 +505,7 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 		if (this.isExpired(attempt, now)) return this.expire(attempt);
 		const jira = await this.readJira(attempt);
 		if (!jira.ok) return undefined;
-		if (!isTransitionCurrent(jira.issue, jira.history, attempt.transitionId ?? '')) {
+		if (!isTransitionCurrent(jira.issue, jira.history, attempt.transitionId ?? '', attempt)) {
 			return this.blockTransition(attempt, jira.issue.statusId !== JIRA_TARGET_STATUS_ID);
 		}
 		const repositories = this.repositories();
@@ -458,20 +525,26 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 		if (fresh?.phase === 'waiting') await this.evaluate(fresh);
 	}
 
+	/** Свежий список одного репозитория; ошибка чтения классифицируется так же, как в клиенте GitHub. */
+	private async listRepo(repo: string): Promise<{ ok: true; listed: PullSummary[] } | { ok: false; failure: GithubFailure }> {
+		try {
+			return { ok: true, listed: await listOpenPullRequestsToMaster(this.env, this.githubToken(), repo, this.hooks) };
+		} catch (error) {
+			return { ok: false, failure: githubFailure(error) };
+		}
+	}
+
 	/** Свежий список одного репозитория против снимка; чтение не завершено — попытка уже перенесена или остановлена. */
 	private async compareRepo(attempt: AttemptRow, repo: string, expected: SnapshotPull[]): Promise<RepoComparison> {
-		let listed: PullSummary[];
-		try {
-			listed = await listOpenPullRequestsToMaster(this.env, this.githubToken(), repo, this.hooks);
-		} catch (error) {
-			const failure = githubFailure(error);
-			console.warn('jira merge: pull list failed', { generation: attempt.generation, repo, code: failure.code, transient: failure.kind === 'transient' });
-			if (failure.kind === 'transient') await this.postpone(attempt, failure.retryAfterMs, attempt.failures + 1);
+		const read = await this.listRepo(repo);
+		if (!read.ok) {
+			console.warn('jira merge: pull list failed', { generation: attempt.generation, repo, code: read.failure.code, transient: read.failure.kind === 'transient' });
+			if (read.failure.kind === 'transient') await this.postpone(attempt, read.failure.retryAfterMs, attempt.failures + 1);
 			else await this.block(attempt, 'search_incomplete', `${repo}: чтение недоступно`, Date.now());
 			return { kind: 'stopped' };
 		}
-		const changes = compareSnapshots(expected, selectGroupPulls(listed, attempt.issueKey).map(toSnapshot));
-		return changes.length > 0 ? { kind: 'changed', note: `${pullReference(changes[0]!)}: ${changes[0]!.detail}` } : { kind: 'same' };
+		const note = groupChange(attempt.issueKey, read.listed, expected);
+		return note === null ? { kind: 'same' } : { kind: 'changed', note };
 	}
 
 	private async readJira(attempt: AttemptRow): Promise<JiraRead> {
@@ -483,25 +556,38 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 		return { ok: false };
 	}
 
-	/** Чтение задачи и истории Jira без побочных эффектов; ошибка чтения никогда не считается подтверждением. */
-	private async readJiraNow(attempt: AttemptRow): Promise<JiraCheck & { issue?: JiraIssueSnapshot; history?: JiraHistoryEntry[] }> {
+	/** Чтение задачи и истории Jira с сохранением позиции; ошибка чтения никогда не считается подтверждением. */
+	private async readJiraNow(attempt: AttemptRow, hooks = this.hooks): Promise<JiraCheck & { issue?: JiraIssueSnapshot; history?: JiraHistoryEntry[] }> {
 		try {
-			const [issue, history] = await Promise.all([
-				fetchIssueSnapshot(this.env, attempt.issueKey, this.hooks),
-				fetchIssueHistory(this.env, attempt.issueKey, this.hooks),
+			const [issue, history] = await Promise.allSettled([
+				fetchIssueSnapshot(this.env, attempt.issueKey, hooks),
+				fetchIssueHistory(this.env, attempt.issueKey, hooks, {
+					cursor: this.store.historyCursor(attempt.generation),
+					save: (cursor) => this.store.saveHistory(attempt.generation, cursor),
+				}),
 			]);
-			return { code: 'ok', issue, history };
+			if (issue.status === 'rejected') throw issue.reason;
+			if (history.status === 'rejected') throw history.reason;
+			return { code: 'ok', issue: issue.value, history: history.value };
 		} catch (error) {
+			if (error instanceof RequestBudgetExceeded) {
+				if (hooks === this.hooks) throw error;
+				return { code: 'unavailable' };
+			}
 			const failure = jiraFailure(error);
 			return failure.transient ? { code: 'transient', retryAfterMs: failure.retryAfterMs } : { code: 'unavailable' };
 		}
 	}
 
 	/** Подтверждённый переход всё ещё актуален: задача та же, в целевом статусе, переход — последний. */
-	private async confirmCurrent(attempt: AttemptRow): Promise<JiraCheck> {
-		const read = await this.readJiraNow(attempt);
+	private async confirmCurrent(attempt: AttemptRow, hooks = this.hooks): Promise<JiraCheck> {
+		const read = await this.readJiraNow(attempt, hooks);
 		if (!read.issue || !read.history) return read;
-		if (isTransitionCurrent(read.issue, read.history, attempt.transitionId ?? '')) return { code: 'ok' };
+		const resolution = resolveTransition(read.issue, read.history, {
+			...attempt,
+			changelogId: attempt.transitionId ?? attempt.changelogId ?? undefined,
+		});
+		if (resolution.ok) return { code: 'ok' };
 		return { code: 'left', leftStatus: read.issue.statusId !== JIRA_TARGET_STATUS_ID };
 	}
 
@@ -519,7 +605,7 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 	/**
 	 * Оценивает готовность каждого PR по свежему чтению; блокировка важнее ожидания, а любые ошибки
 	 * не дают слить по устаревшим данным. Позиция сохраняется до чтения, поэтому раунд продолжается
-	 * после сбоя или исчерпания бюджета запросов.
+	 * после исчерпания бюджета. После сбоя начинается новый раунд.
 	 */
 	private async evaluate(attempt: AttemptRow): Promise<void> {
 		const rows = this.store.pulls(attempt.generation);
@@ -546,11 +632,9 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 					await this.syncCard(attempt.generation);
 					return this.block(attempt, 'group_changed', `${pullReference(row)}: появился новый коммит`, Date.now());
 				}
-				const [runs, combined] = await Promise.all([
-					listCheckRuns(this.env, this.githubToken(), row.repo, row.headSha, this.hooks),
-					getCombinedStatus(this.env, this.githubToken(), row.repo, row.headSha, this.hooks),
-				]);
-				verdict = evaluatePull({ pull, ci: evaluateCi(runs, combined), squashAllowed: this.store.squashAllowed(attempt.generation, row.repo) });
+				const runs = await listCheckRuns(this.env, this.githubToken(), row.repo, row.headSha, this.hooks);
+				const combined = await getCombinedStatus(this.env, this.githubToken(), row.repo, row.headSha, this.hooks);
+				verdict = evaluatePull({ pull, ci: evaluateCi(runs, combined, row.number), squashAllowed: this.store.squashAllowed(attempt.generation, row.repo) });
 			} catch (error) {
 				const failure = githubFailure(error);
 				if (failure.kind === 'transient') {
@@ -603,16 +687,18 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 		const repos = [...new Set(rows.map((row) => row.repo))];
 		const snapshot = rows.map(toSnapshot);
 		// Состав группы проверяется по всем разрешённым репозиториям: новый PR в любом из них меняет группу.
-		for (const repo of repositories) {
-			if (!this.hasBudget(1)) return this.hop(attempt, 0);
+		for (let index = attempt.cursor; index < repositories.length; index++) {
+			if (!this.hasBudget(1)) return this.hop(attempt, index);
+			const repo = repositories[index]!;
 			const comparison = await this.compareRepo(attempt, repo, snapshot.filter((pull) => sameRepo(pull.repo, repo)));
 			if (comparison.kind === 'stopped') return undefined;
 			if (comparison.kind === 'changed') return this.block(attempt, 'group_changed', comparison.note, Date.now());
+			this.store.setStage(attempt.generation, 'pre_merge', index + 1);
 		}
-
+		// Настройки и детали всех PR должны поместиться в один шаг вместе с первым PUT.
+		if (!this.hasBudget(repos.length + rows.length + 3)) return this.hop(attempt, repositories.length);
 		const squashAllowed = new Map<string, boolean>();
 		for (const repo of repos) {
-			if (!this.hasBudget(1)) return this.hop(attempt, 0);
 			try {
 				const settings = await getRepositoryMergeSettings(this.env, this.githubToken(), repo, this.hooks);
 				squashAllowed.set(repo, settings.allowSquashMerge && !settings.archived);
@@ -629,7 +715,6 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 		}
 
 		for (const row of rows) {
-			if (!this.hasBudget(1)) return this.hop(attempt, 0);
 			let pull: PullDetail;
 			try {
 				pull = await getPullRequest(this.env, this.githubToken(), row.repo, row.number, this.hooks);
@@ -650,16 +735,16 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 		// После чтений срок мог истечь, попытку могли отменить или выключить интеграцию.
 		const after = Date.now();
 		if (after >= attempt.deadline) return this.expire(attempt);
+		if (attempt.roundAt === null || after - attempt.roundAt >= CHECK_INTERVAL_MS) {
+			return this.hop({ ...attempt, stage: 'recheck' }, 0);
+		}
 		if (!isJiraMergeEnabled(this.env.JIRA_MERGE_ENABLED)) {
 			this.store.cancelWaiting(attempt.generation, 'disabled', after);
 			return this.settle(attempt.generation);
 		}
 		const first = rows[0]!;
-		// Запрос следует за заявкой без пауз: бюджета должно хватить на заявку, первый запрос и сверку.
-		if (!this.hasBudget(3)) return this.hop(attempt, 0);
 		// Синхронная заявка вместе с первым намерением решает гонку с Cancel: после неё отменить попытку нельзя.
 		if (!this.store.claimFirstMerge(attempt.generation, first.repo, first.number, after, after + CHECK_INTERVAL_MS)) return this.settle(attempt.generation);
-		await this.syncCard(attempt.generation);
 		const claimed = this.store.attempt(attempt.generation);
 		if (claimed) await this.mergeRemaining(claimed, true);
 	}
@@ -669,6 +754,8 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 		const now = Date.now();
 		if (now >= attempt.startedAt + MERGE_COMPLETION_MS) return this.stopMerging(attempt, 'github_unavailable', 'превышено время завершения', now);
 
+		// Первый запрос следует за финальной сверкой; после паузы любой новый запрос начинается со сверки заново.
+		let verified = sendFirst;
 		let firstPending = sendFirst;
 		for (const row of this.store.pulls(attempt.generation)) {
 			if (row.status === 'merged' || row.status === 'skipped') continue;
@@ -691,6 +778,12 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 				if (reconciled !== 'merged') return this.stopMerging(attempt, 'merge_unconfirmed', `${pullReference(row)}: результат не подтверждён`, now);
 				continue;
 			} else {
+				if (!verified) {
+					// Намерения по этому PR ещё нет: сначала сверка перехода и группы, как перед первым запросом.
+					const revalidation = await this.revalidateMerge(attempt);
+					if (revalidation !== 'ok') return undefined;
+					verified = true;
+				}
 				if (!this.hasBudget(4)) return this.pause(attempt);
 				// Свежие предусловия: настройки репозитория, состояние PR и неизменность SHA с момента проверки.
 				let pull: PullDetail;
@@ -719,6 +812,8 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 
 			if (outcome.kind === 'merged') {
 				this.store.recordMergeResult(attempt.generation, row.repo, row.number, 'merged', outcome.mergeSha || 'squash', Date.now());
+				// Telegram не должен задерживать отправку первого PUT после фиксации намерения.
+				if (this.hasBudget(1)) await this.syncCard(attempt.generation);
 				continue;
 			}
 			if (outcome.kind === 'rejected') {
@@ -737,6 +832,65 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 			return undefined;
 		}
 		return this.stopMerging(attempt, 'merge_unconfirmed', 'не все слияния подтверждены', Date.now());
+	}
+
+	/**
+	 * Сверка перед новым запросом после паузы: переход в Jira и состав группы по всем репозиториям,
+	 * кроме уже слитых PR. Раунд хранит позицию, как и сверка ожидания, поэтому укладывается в бюджет.
+	 */
+	private async revalidateMerge(attempt: AttemptRow): Promise<'ok' | 'stopped' | 'postponed'> {
+		if (attempt.cursor === 0) {
+			const check = await this.confirmCurrent(attempt);
+			if (check.code !== 'ok') {
+				if (check.code === 'transient') {
+					await this.postpone(attempt, check.retryAfterMs, attempt.failures + 1);
+					return 'postponed';
+				}
+				if (check.code === 'unavailable') {
+					await this.stopMerging(attempt, 'jira_unavailable', REQUEST_WITHHELD_NOTE, Date.now());
+					return 'stopped';
+				}
+				await this.stopMerging(attempt, check.code === 'left' && check.leftStatus ? 'jira_left_status' : 'not_confirmed', REQUEST_WITHHELD_NOTE, Date.now());
+				return 'stopped';
+			}
+		}
+		const repositories = this.repositories();
+		if (repositories === null || repositoriesScope(repositories) !== attempt.scope) {
+			await this.stopMerging(attempt, 'scope_changed', REQUEST_WITHHELD_NOTE, Date.now());
+			return 'stopped';
+		}
+		const pending = this.store.pulls(attempt.generation).filter((row) => row.status !== 'merged').map(toSnapshot);
+		for (let index = attempt.cursor; index < repositories.length; index++) {
+			if (!this.hasBudget(1)) return this.hopMerge(attempt, index);
+			const repo = repositories[index]!;
+			const read = await this.listRepo(repo);
+			if (!read.ok) {
+				console.warn('jira merge: pull list failed', { generation: attempt.generation, repo, code: read.failure.code, transient: read.failure.kind === 'transient' });
+				if (read.failure.kind === 'transient') {
+					await this.postpone(attempt, read.failure.retryAfterMs, attempt.failures + 1);
+					return 'postponed';
+				}
+				await this.stopMerging(attempt, 'github_error', `${repo}: чтение недоступно`, Date.now());
+				return 'stopped';
+			}
+			const note = groupChange(attempt.issueKey, read.listed, pending.filter((pull) => sameRepo(pull.repo, repo)));
+			if (note !== null) {
+				await this.stopMerging(attempt, 'group_changed', note, Date.now());
+				return 'stopped';
+			}
+			this.store.setStage(attempt.generation, 'recheck', index + 1);
+		}
+		// На запрос следующего PR нужны настройки, чтение PR и сам запрос: иначе продолжение со следующего срабатывания.
+		if (!this.hasBudget(4)) return this.hopMerge(attempt, repositories.length);
+		this.store.setStage(attempt.generation, 'recheck', 0);
+		return 'ok';
+	}
+
+	/** Пауза внутри сверки перед запросом: позиция сохраняется, продолжение — на следующем срабатывании. */
+	private async hopMerge(attempt: AttemptRow, cursor: number): Promise<'postponed'> {
+		this.store.setStage(attempt.generation, 'recheck', cursor);
+		await this.pause(attempt);
+		return 'postponed';
 	}
 
 	/** Сверка результата по состоянию PR; успехом считается только слитый PR с тем же head SHA. */
@@ -787,6 +941,7 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 	private async postpone(attempt: AttemptRow, retryAfterMs: number | null, failures: number): Promise<void> {
 		const now = Date.now();
 		if (PRE_MERGE_PHASES.has(attempt.phase) && now >= attempt.deadline) return this.expire(attempt);
+		if (attempt.phase === 'waiting') this.store.setRound(attempt.generation, null);
 		this.store.postpone(attempt.generation, failures, now + backoffDelay(failures, retryAfterMs));
 		await this.settle(attempt.generation);
 	}
@@ -831,9 +986,18 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 	private async deliverCard(generation: number): Promise<void> {
 		const attempt = this.store.attempt(generation);
 		if (!attempt) return;
+		if (this.spent >= MAX_EXTERNAL_REQUESTS && attempt.cardStatus !== 'failed') {
+			this.store.setCardRetry(generation, Date.now() + ALARM_GRANULARITY_MS, attempt.cardEditFailures);
+			await this.scheduleAlarm();
+			return;
+		}
 		const rendered = renderCard(this.cardView(attempt, this.store.pulls(generation)));
 		if (attempt.cardStatus === 'sent' && attempt.cardMessageId !== null) {
-			if (attempt.cardHash === rendered.hash) return;
+			// Текст в чате актуален; отложенный повтор, если он был, больше не нужен.
+			if (attempt.cardHash === rendered.hash) {
+				if (attempt.cardRetryAt !== null) this.store.setCardHash(generation, rendered.hash);
+				return;
+			}
 			this.spent += 1;
 			const delivery = await editCard(this.env, attempt.cardMessageId, rendered.text, rendered.buttons);
 			// `not_modified`: текст в чате уже совпадает — достаточно запомнить новый хеш.
@@ -842,7 +1006,19 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 				return;
 			}
 			console.warn('jira merge: card edit failed', { generation, code: delivery.code });
-			if (!delivery.retry) this.store.setCardFailed(generation);
+			if (!delivery.retry) {
+				this.store.setCardFailed(generation);
+				return;
+			}
+			// Повторяемый сбой переносится на alarm: попытка к этому моменту может быть уже завершена,
+			// и без запланированного повтора чат остался бы без итога и кнопки Retry.
+			const failures = attempt.cardEditFailures + 1;
+			if (failures > CARD_RETRY_DELAYS_MS.length) {
+				this.store.setCardFailed(generation);
+				return;
+			}
+			this.store.setCardRetry(generation, Date.now() + CARD_RETRY_DELAYS_MS[failures - 1]!, failures);
+			await this.scheduleAlarm();
 			return;
 		}
 		if (attempt.cardStatus === 'failed' || attempt.cardAttempts >= MAX_CARD_ATTEMPTS) return;

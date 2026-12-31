@@ -45,6 +45,23 @@ describe('Jira read client', () => {
 		expect(world.callsTo('/changelog').map((call) => new URL(call.url).search)).toEqual(['?startAt=0&maxResults=100', '?startAt=100&maxResults=100']);
 	});
 
+	it('advances by the returned entries when Jira caps the page below the requested maxResults', async () => {
+		const world = new World().useFirstEntryHistory();
+		world.history = [...world.history, ...Array.from({ length: 118 }, (_, index) => ({ id: String(60000 + index), created: NOW + index, items: [{ field: 'description' }] }))];
+		world.historyPageLimit = 50;
+		vi.spyOn(globalThis, 'fetch').mockImplementation(world.handle);
+		const history = await fetchIssueHistory(jiraEnv, 'BH-1942');
+		// Шаг по запрошенным 100 пропустил бы записи 50–99, среди которых может быть выход из статуса и повторный вход.
+		expect(history.map((entry) => entry.id)).toEqual(['58940', '58957', ...Array.from({ length: 118 }, (_, index) => String(60000 + index))]);
+		expect(world.callsTo('/changelog').map((call) => new URL(call.url).searchParams.get('startAt'))).toEqual(['0', '50', '100']);
+	});
+
+	it('rejects a page that makes no progress instead of reading it as the end of history', async () => {
+		const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ isLast: false, startAt: 0, maxResults: 100, total: 400, values: [] }));
+		expect(await failure(() => fetchIssueHistory(jiraEnv, 'BH-1942'))).toEqual({ message: 'jira_history_stalled', transient: false, retryAfterMs: null });
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
 	it('classifies Jira failures: permanent for 401 and malformed answers, transient for 5xx and network', async () => {
 		const world = new World();
 		const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(world.handle);
@@ -61,10 +78,13 @@ describe('Jira read client', () => {
 	});
 
 	it('refuses to call Jira without a token and bounds the history depth', async () => {
-		const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ unexpected: true }));
+		const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => Response.json({ unexpected: true }));
 		expect(await failure(() => fetchIssueSnapshot({ ...jiraEnv, JIRA_API_TOKEN: '' }, 'BH-1942'))).toEqual({ message: 'jira_not_configured', transient: false, retryAfterMs: null });
 		expect(fetchMock).not.toHaveBeenCalled();
-		fetchMock.mockImplementation(async () => Response.json({ isLast: false, startAt: 0, values: Array.from({ length: 100 }, (_, index) => ({ id: String(index), created: '2026-12-30T09:00:00.000+0300', items: [] })) }));
+		// Страницы по 100 записей без конца: как реальный сервер, ответ повторяет запрошенный startAt.
+		fetchMock.mockImplementation(async (input) =>
+			Response.json({ isLast: false, startAt: Number(new URL(input instanceof Request ? input.url : String(input)).searchParams.get('startAt')), values: Array.from({ length: 100 }, (_, index) => ({ id: String(index), created: '2026-12-30T09:00:00.000+0300', items: [] })) }),
+		);
 		expect(await failure(() => fetchIssueHistory(jiraEnv, 'BH-1942'))).toEqual({ message: 'jira_history_too_large', transient: false, retryAfterMs: null });
 		expect(fetchMock).toHaveBeenCalledTimes(50);
 	});

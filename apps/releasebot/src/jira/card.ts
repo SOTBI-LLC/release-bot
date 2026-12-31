@@ -42,6 +42,20 @@ export interface RenderedCard {
 
 export const CALLBACK_PREFIX = 'jm';
 const MOSCOW_TIME = new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', hour: '2-digit', minute: '2-digit' });
+/** Telegram принимает до 4096 символов в сообщении; карточка укладывается в меньший бюджет с запасом. */
+export const CARD_TEXT_LIMIT = 4096;
+const CARD_TEXT_BUDGET = 3500;
+/** Минимум на один PR: номер, статус, ссылка и разделители; ветка и пояснение — только в остаток. */
+const MIN_PULL_ROOM = 140;
+const MAX_BRANCH_LENGTH = 60;
+const MAX_DETAIL_LENGTH = 240;
+const MAX_NOTE_LENGTH = 300;
+
+/** Укороченная строка с многоточием: пояснения обрезаются, а не теряются вместе с карточкой. */
+function clip(value: string, max: number): string {
+	if (value.length <= max) return value;
+	return `${value.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+}
 
 const REASON_TEXT: Record<string, string> = {
 	no_pulls: 'открытых PR с ключом задачи не найдено',
@@ -129,7 +143,7 @@ function footer(view: CardView): string[] {
 	const lines: string[] = [];
 	if (view.phase === 'blocked' || view.phase === 'cancelled' || view.phase === 'failed' || view.phase === 'partial') {
 		const reason = reasonText(view.reason);
-		if (reason) lines.push(`Причина: ${reason}${view.note ? `. ${view.note}` : ''}`);
+		if (reason) lines.push(`Причина: ${reason}${view.note ? `. ${clip(view.note, MAX_NOTE_LENGTH)}` : ''}`);
 	}
 	if (view.phase === 'partial' || view.phase === 'failed') {
 		const merged = view.pulls.filter((pull) => pull.status === 'merged').length;
@@ -149,16 +163,35 @@ function hash(text: string, buttons: CardButton[]): string {
 	return (value >>> 0).toString(16);
 }
 
+/** Две строки PR в отведённом числе символов: номер, статус и ссылка обязательны, ветка и пояснение сокращаются. */
+function pullLines(pull: CardPull, room: number): string[] {
+	const link = `  ${pullUrl(pull.repo, pull.number)}`;
+	const reference = pullReference(pull);
+	const status = PULL_STATUS_TEXT[pull.status];
+	const spare = Math.max(0, room - (`• ${reference} — ${status}`.length + link.length + 2));
+	const branch = spare >= 10 ? ` (${clip(pull.headRef, Math.min(MAX_BRANCH_LENGTH, spare - 7))})` : '';
+	const detail =
+		pull.detail && spare - branch.length >= 10 ? `: ${clip(pull.detail, Math.min(MAX_DETAIL_LENGTH, spare - branch.length - 2))}` : '';
+	return [`• ${reference}${branch} — ${status}${detail}`, link];
+}
+
+/**
+ * Карточка целиком укладывается в бюджет символов Telegram: заголовок, причина и итог не сокращаются,
+ * а длинные имена веток и пояснения CI обрезаются, чтобы сообщение (в том числе редактирование) не было отклонено.
+ */
 export function renderCard(view: CardView): RenderedCard {
-	const lines = [`🔧 ${view.issueKey} · попытка №${view.generation}`, `Jira: ${view.jiraBaseUrl}/browse/${view.issueKey}`, '', header(view)];
+	const head = [`🔧 ${view.issueKey} · попытка №${view.generation}`, `Jira: ${view.jiraBaseUrl}/browse/${view.issueKey}`, '', header(view)];
+	const tail = footer(view).map((line) => `\n${line}`);
+	const available = CARD_TEXT_BUDGET - head.join('\n').length - tail.join('').length - 32;
+	const shown = Math.min(view.pulls.length, Math.max(1, Math.floor(available / MIN_PULL_ROOM)));
+	const room = view.pulls.length > 0 ? Math.floor(available / shown) : 0;
+	const lines = [...head];
 	if (view.pulls.length > 0) {
 		lines.push('', 'PR:');
-		for (const pull of view.pulls) {
-			const detail = pull.detail ? `: ${pull.detail}` : '';
-			lines.push(`• ${pullReference(pull)} (${pull.headRef}) — ${PULL_STATUS_TEXT[pull.status]}${detail}`, `  ${pullUrl(pull.repo, pull.number)}`);
-		}
+		for (const pull of view.pulls.slice(0, shown)) lines.push(...pullLines(pull, room));
+		if (view.pulls.length > shown) lines.push(`…ещё ${view.pulls.length - shown} PR`);
 	}
-	lines.push(...footer(view).map((line) => `\n${line}`));
+	lines.push(...tail);
 	const buttons: CardButton[] = [];
 	if (view.cancellable) buttons.push({ text: 'Cancel', data: callbackData('cancel', view.issueId, view.generation) });
 	if (view.retryable) buttons.push({ text: 'Retry', data: callbackData('retry', view.issueId, view.generation) });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { callbackData, parseJiraMergeCallback, pullReference, pullUrl, reasonText, renderCard } from '../src/jira/card';
+import { CARD_TEXT_LIMIT, callbackData, parseJiraMergeCallback, pullReference, pullUrl, reasonText, renderCard } from '../src/jira/card';
 import type { CardPull, CardView } from '../src/jira/card';
 
 const pulls: CardPull[] = [
@@ -72,6 +72,45 @@ describe('attempt card', () => {
 		expect(success).toContain('Выкладка — вручную через уведомления о сборке');
 		const expired = renderCard(view({ phase: 'expired', pulls: [], retryable: true, cancellable: false })).text;
 		expect(expired).toContain('Истёк час ожидания');
+	});
+
+	it('keeps the whole card within the Telegram limit by shortening branches and CI details', () => {
+		const checkName = 'Build and publish the docker image for the service and run the integration tests';
+		const detail = `CI выполняется: ${Array.from({ length: 40 }, (_, index) => `${checkName} #${index}`).join(', ')}`;
+		const crowded = view({
+			pulls: Array.from({ length: 10 }, (_, index) => ({
+				...pulls[0]!,
+				repo: `SOTBI-LLC/service-${index}`,
+				number: index + 1,
+				headRef: `feature/BH-1942-${'x'.repeat(200)}`,
+				status: 'waiting' as const,
+				detail,
+			})),
+		});
+		const text = renderCard(crowded).text;
+		// Без бюджета такая карточка занимала бы более 4600 символов, и Telegram отклонил бы редактирование.
+		expect(detail.length * 10).toBeGreaterThan(CARD_TEXT_LIMIT);
+		expect(text.length).toBeLessThanOrEqual(CARD_TEXT_LIMIT);
+		expect(text).toContain('🔧 BH-1942 · попытка №3');
+		expect(text).toContain('⏳ Ожидание готовности группы');
+		expect(text).toContain('Срок ожидания до 10:00 МСК.');
+		for (let index = 0; index < 10; index += 1) {
+			expect(text).toContain(`https://github.com/SOTBI-LLC/service-${index}/pull/${index + 1}`);
+			// Ветка сокращена до 60 символов, пояснение — до оставшегося места; номер, статус и начало пояснения сохранены.
+			const line = text.split('\n').find((candidate) => candidate.startsWith(`• service-${index}#${index + 1} `))!;
+			expect(line.startsWith(`• service-${index}#${index + 1} (feature/BH-1942-${'x'.repeat(43)}…) — ⏳ ожидает: CI выполняется: ${checkName} #0, ${checkName} #1, `)).toBe(true);
+			expect(line.endsWith('…')).toBe(true);
+		}
+	});
+
+	it('shortens the stop note and lists the remaining pulls when even links do not fit', () => {
+		const blocked = renderCard(view({ phase: 'blocked', reason: 'ci_failed', note: 'y'.repeat(2000), pulls: [], retryable: true, cancellable: false }));
+		expect(blocked.text).toContain(`Причина: CI не прошёл. ${'y'.repeat(299)}…`);
+		expect(blocked.text.length).toBeLessThanOrEqual(CARD_TEXT_LIMIT);
+		expect(blocked.buttons.map((button) => button.text)).toEqual(['Retry']);
+		const many = renderCard(view({ pulls: Array.from({ length: 40 }, (_, index) => ({ ...pulls[1]!, number: index + 1 })) })).text;
+		expect(many.length).toBeLessThanOrEqual(CARD_TEXT_LIMIT);
+		expect(many).toMatch(/…ещё \d+ PR\n\nСрок ожидания до 10:00 МСК\./);
 	});
 
 	it('hashes text and buttons to skip identical edits', () => {

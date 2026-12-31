@@ -7,6 +7,7 @@ export const GITHUB_API_VERSION = '2022-11-28';
 const REQUEST_TIMEOUT_MS = 15_000;
 
 /** Счётчик исходящих запросов в пределах одного запуска: работа делится по бюджету подзапросов. */
+export class RequestBudgetExceeded extends Error {}
 export type RequestHooks = { onRequest?: () => void };
 
 export type GithubFailure =
@@ -30,6 +31,7 @@ export type GithubEnv = { GITHUB_API_BASE_URL: string };
 
 /** Любая непонятная ошибка считается временной: повторять чтение безопасно, мутации защищены отдельно. */
 export function githubFailure(error: unknown): GithubFailure {
+	if (error instanceof RequestBudgetExceeded) throw error;
 	return isGithubApiError(error) ? error.failure : { kind: 'transient', code: 'github_unknown', retryAfterMs: null };
 }
 
@@ -71,8 +73,8 @@ export async function githubRequest(
 		throw new GithubApiError({ kind: 'permanent', code: 'github_url_not_allowed', status: null });
 	}
 	let response: Response;
+	hooks.onRequest?.();
 	try {
-		hooks.onRequest?.();
 		response = await fetch(`${base}${path}`, {
 			method,
 			headers: {

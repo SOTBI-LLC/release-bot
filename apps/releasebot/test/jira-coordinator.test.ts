@@ -83,23 +83,19 @@ describe('accepting transitions', () => {
 		expect(h.world.mergeCalls()).toHaveLength(0);
 	});
 
-	it('cancels a redelivery of a handled transition that arrived under another event key', async () => {
+	it('deduplicates against the confirmed Jira time even across opposite clock offsets', async () => {
 		const h = setup();
 		twoPullsWithRunningCi(h.world);
 		const base = h.event();
-		// Два события без ID записи истории по краям допуска: между собой они не сворачиваются (18 секунд),
+		// Два события без ID записи истории по краям допуска: разница 18 секунд,
 		// но оба относятся к одной записи истории 58957.
 		await h.coordinator.accept({ ...base, changelogId: undefined, transitionedAt: base.transitionedAt - 9_000 });
 		await h.alarm();
 		expect((await h.status()).attempt).toMatchObject({ generation: 1, phase: 'waiting', transitionId: '58957' });
 		const again = { ...base, changelogId: undefined, transitionedAt: base.transitionedAt + 9_000 };
-		expect(await h.coordinator.accept(again)).toEqual({ accepted: true, reason: 'accepted', generation: 2 });
-		await h.alarm();
-		const status = await h.status();
-		expect(status.attempt).toMatchObject({ generation: 2, phase: 'cancelled', reason: 'duplicate_transition' });
-		expect(await h.coordinator.status().then((s) => s.generation)).toBe(2);
-		expect(h.world.cardTexts()).toHaveLength(2);
-		expect(h.world.cardTexts()[1]).toContain('этот переход уже обработан другой попыткой');
+		expect(await h.coordinator.accept(again)).toEqual({ accepted: false, reason: 'duplicate', generation: 1 });
+		expect((await h.status()).attempt).toMatchObject({ generation: 1, phase: 'waiting' });
+		expect(h.world.cardTexts()).toHaveLength(1);
 		expect(h.world.mergeCalls()).toHaveLength(0);
 	});
 

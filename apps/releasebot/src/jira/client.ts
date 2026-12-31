@@ -7,7 +7,8 @@ import type { JiraHistoryEntry, JiraIssueSnapshot } from './transition';
 
 const REQUEST_TIMEOUT_MS = 15_000;
 const PAGE_SIZE = 100;
-const MAX_PAGES = 50;
+/** Глубина истории ограничена числом записей, а не страниц: лимит страницы у Jira может быть меньше запрошенного. */
+const MAX_HISTORY_ENTRIES = 5000;
 
 type JiraEnv = { JIRA_BASE_URL: string; JIRA_API_TOKEN: string; JIRA_USER_EMAIL?: string };
 
@@ -50,8 +51,8 @@ async function requestJson(env: JiraEnv, path: string, hooks: RequestHooks = {})
 	}
 	const headers = { Accept: 'application/json', Authorization: authorization(env) };
 	let response: Response;
+	hooks.onRequest?.();
 	try {
-		hooks.onRequest?.();
 		response = await fetch(`${base}/rest/api/3${path}`, {
 			headers,
 			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -96,7 +97,7 @@ const ChangelogPageSchema = z.object({
 		z.object({
 			id: z.string(),
 			created: z.string(),
-				items: z.array(z.object({ field: z.string(), fieldId: z.string().optional(), from: z.string().nullish(), to: z.string().nullish() })),
+			items: z.array(z.object({ field: z.string(), fieldId: z.string().optional(), from: z.string().nullish(), to: z.string().nullish() })),
 		}),
 	),
 });
@@ -109,19 +110,48 @@ export async function fetchIssueSnapshot(env: JiraEnv, issueKey: string, hooks: 
 	return { id, key, projectKey: fields.project.key, statusId: fields.status.id, statusName: fields.status.name };
 }
 
-/** Полная история изменений задачи по страницам, от ранних записей к поздним. */
-export async function fetchIssueHistory(env: JiraEnv, issueKey: string, hooks: RequestHooks = {}): Promise<JiraHistoryEntry[]> {
-	const history: JiraHistoryEntry[] = [];
-	for (let page = 0; page < MAX_PAGES; page++) {
-		const parsed = ChangelogPageSchema.safeParse(
-			await requestJson(env, `/issue/${encodeURIComponent(issueKey)}/changelog?startAt=${page * PAGE_SIZE}&maxResults=${PAGE_SIZE}`, hooks),
-		);
+/** Сохранённый префикс истории содержит только смены статуса. Последнюю запись перечитываем
+ * для проверки непрерывности и получения всех новых переходов, включая выход и возврат. */
+export interface HistoryCursor {
+	offset: number;
+	anchor: string;
+	statuses: JiraHistoryEntry[];
+}
+
+export interface HistoryProgress {
+	cursor?: HistoryCursor;
+	save: (cursor: HistoryCursor) => void;
+}
+
+/**
+ * Полная история изменений задачи по страницам, от ранних записей к поздним. Смещение следующей
+ * страницы считается по фактически возвращённым записям: Jira вправе отдать меньше `maxResults`,
+ * и шаг по запрошенному размеру пропускал бы записи. Страница без прогресса — не конец истории:
+ * неполная история может подтвердить уже отменённый переход.
+ */
+export async function fetchIssueHistory(env: JiraEnv, issueKey: string, hooks: RequestHooks = {}, progress?: HistoryProgress): Promise<JiraHistoryEntry[]> {
+	const history = [...(progress?.cursor?.statuses ?? [])];
+	let startAt = progress?.cursor?.offset ?? 0;
+	let anchor = progress?.cursor?.anchor;
+	let pages = 0;
+	for (;;) {
+		const parsed = ChangelogPageSchema.safeParse(await requestJson(env, `/issue/${encodeURIComponent(issueKey)}/changelog?startAt=${startAt}&maxResults=${PAGE_SIZE}`, hooks));
 		if (!parsed.success) throw new JiraApiError('jira_schema', false);
 		const data = parsed.data;
-		for (const value of data.values) {
-			history.push({ id: value.id, created: parseTimestampField(value.created, value.id), items: value.items });
+		if (data.startAt !== startAt || (anchor && data.values[0]?.id !== anchor)) throw new JiraApiError('jira_history_changed', false);
+		anchor = undefined;
+		pages++;
+		const next = startAt + data.values.length;
+		if (next > MAX_HISTORY_ENTRIES || (!data.isLast && next === MAX_HISTORY_ENTRIES)) throw new JiraApiError('jira_history_too_large', false);
+		for (const [index, value] of data.values.entries()) {
+			const items = progress ? value.items.filter((item) => item.field === 'status' || item.fieldId === 'status') : value.items;
+			if (progress && index === data.values.length - 1 && (pages % 10 === 0 || (data.isLast && pages > 1))) {
+				progress.save({ offset: next - 1, anchor: value.id, statuses: [...history] });
+			}
+			if (!progress || items.length) history.push({ id: value.id, created: parseTimestampField(value.created, value.id), items });
 		}
-		if (data.isLast || data.values.length === 0) return history;
+		if (data.isLast) return history;
+		if (next <= startAt) throw new JiraApiError('jira_history_stalled', false);
+		startAt = next;
 	}
-	throw new JiraApiError('jira_history_too_large', false);
 }

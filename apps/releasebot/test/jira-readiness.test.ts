@@ -103,3 +103,19 @@ describe('pull readiness', () => {
 		expect(evaluateGroup([waiting, blocked, ready])).toEqual(blocked);
 	});
 });
+
+describe('CI evidence for the selected PR', () => {
+	const job = { ...passed('build & push image / build'), app: { slug: 'github-actions' }, pull_requests: [{ number: 7 }] };
+	it('accepts a reusable Actions build only for the linked PR', () => {
+		expect(evaluateCi([job], empty, 7).state).toBe('passed');
+		expect(evaluateCi([job], empty, 8).state).toBe('unknown');
+		expect(evaluateCi([{ ...job, app: { slug: 'other' } }], empty, 7).state).toBe('unknown');
+		expect(evaluateCi([{ ...job, pull_requests: [] }], empty, 7).state).toBe('unknown');
+	});
+
+	it('requires a CI signal alongside an auxiliary success', () => {
+		const auxiliary = { state: 'success', totalCount: 1, statuses: [status(1, 'CodeRabbit', 'success')] };
+		expect(evaluateCi([passed('Restart / Restart Dynamic')], auxiliary, 7).state).toBe('unknown');
+		expect(evaluateCi([job], auxiliary, 7).state).toBe('passed');
+	});
+});

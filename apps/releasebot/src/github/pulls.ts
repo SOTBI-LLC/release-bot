@@ -42,7 +42,16 @@ const PullDetailSchema = PullListItemSchema.extend({
 
 const CheckRunsSchema = z.object({
 	total_count: z.number(),
-	check_runs: z.array(z.object({ id: z.number(), name: z.string(), status: z.string(), conclusion: z.string().nullable() })),
+	check_runs: z.array(
+		z.object({
+			app: z.object({ slug: z.string().optional() }).nullable().optional(),
+			pull_requests: z.array(z.object({ number: z.number() })).optional(),
+			id: z.number(),
+			name: z.string(),
+			status: z.string(),
+			conclusion: z.string().nullable(),
+		}),
+	),
 });
 
 const CombinedStatusPageSchema = z.object({
@@ -81,10 +90,7 @@ export interface RepositoryMergeSettings {
 	archived: boolean;
 }
 
-export type MergeOutcome =
-	| { kind: 'merged'; mergeSha: string }
-	| { kind: 'rejected'; status: number | null; code: string }
-	| { kind: 'unknown'; code: string };
+export type MergeOutcome = { kind: 'merged'; mergeSha: string } | { kind: 'rejected'; status: number | null; code: string } | { kind: 'unknown'; code: string };
 
 function parse<T>(schema: z.ZodType<T>, json: unknown): T {
 	const parsed = schema.safeParse(json);
@@ -147,10 +153,25 @@ async function readAllPages<T>(env: GithubEnv, token: string, path: string, page
 }
 
 /** Открытые PR с базой `master` одного репозитория в объёме списка, все страницы. */
-export async function listOpenPullRequestsToMaster(env: GithubEnv, token: string, repo: string, hooks: RequestHooks = {}): Promise<PullSummary[]> {
+export async function listOpenPullRequestsToMaster(
+	env: GithubEnv,
+	token: string,
+	repo: string,
+	hooks: RequestHooks = {},
+	observe?: (page: PullSummary[]) => void,
+): Promise<PullSummary[]> {
 	const path = `/repos/${repo}/pulls?state=open&base=${JIRA_BASE_BRANCH}&sort=created&direction=desc`;
-	const items = await readAllPages(env, token, path, (json) => parse(z.array(PullListItemSchema), json), hooks);
-	return items.map((item) => toSummary(item, repo));
+	return readAllPages(
+		env,
+		token,
+		path,
+		(json) => {
+			const page = parse(z.array(PullListItemSchema), json).map((item) => toSummary(item, repo));
+			observe?.(page);
+			return page;
+		},
+		hooks,
+	);
 }
 
 export async function getPullRequest(env: GithubEnv, token: string, repo: string, pullNumber: number, hooks: RequestHooks = {}): Promise<PullRequest> {

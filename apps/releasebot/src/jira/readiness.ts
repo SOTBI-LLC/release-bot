@@ -1,6 +1,8 @@
 import { JIRA_BASE_BRANCH } from './config';
 
 export interface CheckRun {
+	app?: { slug?: string } | null;
+	pull_requests?: { number: number }[];
 	id: number;
 	name: string;
 	status: string;
@@ -20,11 +22,7 @@ export interface CombinedStatus {
 	statuses: CommitStatus[];
 }
 
-export type CiVerdict =
-	| { state: 'passed' }
-	| { state: 'running'; detail: string }
-	| { state: 'unknown' }
-	| { state: 'failed'; detail: string };
+export type CiVerdict = { state: 'passed' } | { state: 'running'; detail: string } | { state: 'unknown' } | { state: 'failed'; detail: string };
 
 // `stale` — результат заменён повторным запуском; учитывается только последний запуск с тем же именем.
 const FAILED_CHECK_CONCLUSIONS = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure']);
@@ -40,6 +38,16 @@ function latestByIdentity<T>(items: T[], identity: (item: T) => string, order: (
 	return [...latest.values()];
 }
 
+// Имена заданий в deploy.yaml и deploy-dynamic.yaml, включая вызываемые workflows.
+// Вспомогательные проверки могут блокировать группу, но сами по себе не подтверждают CI.
+const CI_JOB = /^(?:ci|lint|test|build(?: & push image)?)(?:$|\s*\/)/i;
+
+function confirmsCi(run: CheckRun, pullNumber?: number): boolean {
+	if (run.conclusion !== 'success' || !CI_JOB.test(run.name)) return false;
+	if (run.app !== undefined && run.app?.slug !== 'github-actions') return false;
+	return pullNumber === undefined || run.pull_requests === undefined || run.pull_requests.some((pr) => pr.number === pullNumber);
+}
+
 /**
  * Оценивает CI проверяемой версии по Check Runs и сводному статусу коммита. Успех подтверждается только
  * явным успешным результатом (Check Run или статус коммита); `skipped`, `neutral` и `stale` ничего не
@@ -47,10 +55,10 @@ function latestByIdentity<T>(items: T[], identity: (item: T) => string, order: (
  * отрицательный результат на непрочитанной странице всё равно блокирует. Пустые commit statuses при
  * успешных Actions — норма, а отсутствие любых данных — неизвестное состояние, а не успех.
  */
-export function evaluateCi(checkRuns: CheckRun[], combined: CombinedStatus): CiVerdict {
+export function evaluateCi(checkRuns: CheckRun[], combined: CombinedStatus, pullNumber?: number): CiVerdict {
 	const runs = latestByIdentity(
 		checkRuns.filter((run) => run.conclusion !== 'stale'),
-		(run) => run.name,
+		(run) => JSON.stringify([run.app?.slug, run.name, run.pull_requests?.some((pr) => pr.number === pullNumber)]),
 		(run) => run.id,
 	);
 	const statuses = latestByIdentity(
@@ -74,7 +82,7 @@ export function evaluateCi(checkRuns: CheckRun[], combined: CombinedStatus): CiV
 	if (running.length > 0) return { state: 'running', detail: running.join(', ') };
 	if (hasContexts && combined.state === 'pending') return { state: 'running', detail: 'сводный статус коммита: pending' };
 
-	const succeeded = runs.some((run) => run.conclusion === 'success') || statuses.some((status) => status.state === 'success');
+	const succeeded = runs.some((run) => confirmsCi(run, pullNumber)) || statuses.some((status) => status.state === 'success' && CI_JOB.test(status.context));
 	return succeeded ? { state: 'passed' } : { state: 'unknown' };
 }
 
@@ -96,10 +104,7 @@ export interface PullReadinessInput {
 export type WaitReason = 'ci_running' | 'ci_unknown' | 'mergeability' | 'rules' | 'unstable';
 export type BlockReason = 'draft' | 'base_changed' | 'fork' | 'closed' | 'squash_disabled' | 'conflict' | 'ci_failed';
 
-export type PullVerdict =
-	| { state: 'ready' }
-	| { state: 'waiting'; reason: WaitReason; detail: string }
-	| { state: 'blocked'; reason: BlockReason; detail: string };
+export type PullVerdict = { state: 'ready' } | { state: 'waiting'; reason: WaitReason; detail: string } | { state: 'blocked'; reason: BlockReason; detail: string };
 
 /**
  * Готовность одного PR: открыт, не черновик, из того же репозитория, без конфликтов,

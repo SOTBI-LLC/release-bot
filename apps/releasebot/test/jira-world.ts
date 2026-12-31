@@ -329,8 +329,13 @@ export class World {
 		return this.calls.filter((call) => call.method === 'PUT' && call.path.endsWith('/merge'));
 	}
 
+	/** Обращения, в pathname которых есть фрагмент. Имени сервера в pathname нет — для этого есть `callsToHost`. */
 	callsTo(fragment: string): Call[] {
 		return this.calls.filter((call) => call.path.includes(fragment));
+	}
+
+	callsToHost(hostname: string): Call[] {
+		return this.calls.filter((call) => new URL(call.url).hostname === hostname);
 	}
 
 	/** Обращения к списку PR репозиториев. */

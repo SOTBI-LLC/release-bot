@@ -26,17 +26,9 @@ export interface JiraStatusChange {
 	toStatusId: string;
 }
 
-export type TransitionRejection =
-	| 'issue_mismatch'
-	| 'other_project'
-	| 'not_in_target_status'
-	| 'no_status_change'
-	| 'ambiguous'
-	| 'event_not_latest_transition';
+export type TransitionRejection = 'issue_mismatch' | 'other_project' | 'not_in_target_status' | 'no_status_change' | 'ambiguous' | 'event_not_latest_transition';
 
-export type TransitionResolution =
-	| { ok: true; transitionId: string; transitionedAt: number }
-	| { ok: false; reason: TransitionRejection };
+export type TransitionResolution = { ok: true; transitionId: string; transitionedAt: number } | { ok: false; reason: TransitionRejection };
 
 function isStatusItem(item: JiraHistoryEntry['items'][number]): boolean {
 	return item.field === 'status' || item.fieldId === 'status';
@@ -105,10 +97,15 @@ export function resolveTransition(
 }
 
 /** Повторная сверка известного перехода: он всё ещё последняя смена статуса, задача не покидала целевой статус. */
-export function isTransitionCurrent(issue: JiraIssueSnapshot, history: JiraHistoryEntry[], transitionId: string): boolean {
+export function isTransitionCurrent(
+	issue: JiraIssueSnapshot,
+	history: JiraHistoryEntry[],
+	transitionId: string,
+	expected?: Pick<JiraTransitionEvent, 'issueId' | 'issueKey'>,
+): boolean {
 	return resolveTransition(issue, history, {
-		issueId: issue.id,
-		issueKey: issue.key,
+		issueId: expected?.issueId ?? issue.id,
+		issueKey: expected?.issueKey ?? issue.key,
 		fromStatusId: '',
 		transitionedAt: 0,
 		changelogId: transitionId,

@@ -57,5 +57,5 @@ export function classifyEvent(event: JiraTransitionEvent): EventVerdict {
 
 /** Точный ключ повтора одного сообщения; повтор с отклонением времени сворачивается в хранилище по допуску. */
 export function eventKey(event: JiraTransitionEvent): string {
-	return [event.issueId, event.transitionedAt, event.fromStatusId, event.toStatusId].join(':');
+	return [event.issueId, event.transitionedAt, event.fromStatusId, event.toStatusId, event.changelogId ?? ''].join(':');
 }
