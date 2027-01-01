@@ -816,9 +816,10 @@ export class JiraMergeCoordinator extends DurableObject<Env> {
 				let ci: CiVerdict;
 				try {
 					const settings = await getRepositoryMergeSettings(this.env, this.githubToken(), row.repo, this.hooks);
-					pull = await getPullRequest(this.env, this.githubToken(), row.repo, row.number, this.hooks);
 					const runs = await listCheckRuns(this.env, this.githubToken(), row.repo, row.headSha, this.hooks);
 					const combined = await getCombinedStatus(this.env, this.githubToken(), row.repo, row.headSha, this.hooks);
+					// Читаем PR последним: пока загружались страницы CI, база могла измениться без смены head SHA.
+					pull = await getPullRequest(this.env, this.githubToken(), row.repo, row.number, this.hooks);
 					allowed = settings.allowSquashMerge && !settings.archived;
 					ci = evaluateCi(runs, combined, row.number);
 				} catch (error) {

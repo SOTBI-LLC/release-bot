@@ -43,8 +43,8 @@ function apiKinds(h: Harness, from: number): string[] {
 	});
 }
 
-/** Новый запрос после паузы: сверка Jira, все репозитории, настройки, PR, CI той же версии и сам запрос. */
-const REQUEST_AFTER_PAUSE = ['jira:issue', 'jira:history', ...REPOSITORIES.map(() => 'list'), 'settings', 'detail', 'ci:runs', 'ci:status', 'merge'];
+/** Новый запрос после паузы: сверка Jira, все репозитории, настройки, CI той же версии, PR и сам запрос. */
+const REQUEST_AFTER_PAUSE = ['jira:issue', 'jira:history', ...REPOSITORIES.map(() => 'list'), 'settings', 'ci:runs', 'ci:status', 'detail', 'merge'];
 
 /** Пауза между запросами: sotbisrv#12 слит, а перед запросом по timetable#7 GitHub ещё вычисляет слияние. */
 async function pauseBeforeSecondPull(h: Harness): Promise<void> {
@@ -352,6 +352,20 @@ describe('merging', () => {
 			['failed', 'ci_failed'],
 		]);
 		expect(h.world.mergeCalls()).toHaveLength(1);
+	});
+
+	it('withholds the next merge if the base changes during the final CI read without a new commit', async () => {
+		const h = setup();
+		await pauseBeforeSecondPull(h);
+		h.world.onRequest = (call) => {
+			if (call.path.endsWith(`/commits/${SHA_TT}/status`)) h.world.findPull(TIMETABLE, 7)!.baseRef = 'develop';
+		};
+		h.advance(CHECK_INTERVAL_MS);
+		await h.alarm();
+		const status = await h.status();
+		expect(h.world.mergeCalls()).toHaveLength(1);
+		expect(status.attempt).toMatchObject({ phase: 'partial', reason: 'precondition', note: 'timetable#7: изменена базовая ветка' });
+		expect(status.pulls[1]).toMatchObject({ status: 'failed', headSha: SHA_TT, intentAt: null });
 	});
 
 	it('rechecks CI before every remaining request even without a pause', async () => {
