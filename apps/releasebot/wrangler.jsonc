@@ -30,12 +30,20 @@
 				"name": "RELEASE_STORE",
 				"class_name": "ReleaseStore",
 			},
+			{
+				"name": "JIRA_MERGE_COORDINATOR",
+				"class_name": "JiraMergeCoordinator",
+			},
 		],
 	},
 	"migrations": [
 		{
 			"tag": "v1",
 			"new_sqlite_classes": ["ReleaseStore"],
+		},
+		{
+			"tag": "v2",
+			"new_sqlite_classes": ["JiraMergeCoordinator"],
 		},
 	],
 	/**
@@ -50,6 +58,11 @@
 		"RELEASEBOT_WORKFLOW_FILE": "restart.yaml",
 		"TELEGRAM_ALLOWED_USER_IDS": "393285252,393413312,580619099,171234189",
 		"TELEGRAM_CHAT_ID": "-1001853482448",
+		"JIRA_BASE_URL": "https://bazys.atlassian.net",
+		"JIRA_USER_EMAIL": "",
+		"JIRA_MERGE_REPOSITORIES": "SOTBI-LLC/sotbisrv,SOTBI-LLC/timetable,SOTBI-LLC/motivation,SOTBI-LLC/parser1c,SOTBI-LLC/reporter,SOTBI-LLC/excelgen,SOTBI-LLC/notifier",
+		// Автослияние включается явным "true" после настройки секрета, токенов и правила Jira Automation.
+		"JIRA_MERGE_ENABLED": "false",
 	},
 	/**
 	 * Static Assets

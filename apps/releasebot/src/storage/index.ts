@@ -1,2 +1,2 @@
-export { getReleaseStore } from './client';
+export { getJiraMergeCoordinator, getReleaseStore } from './client';
 export { ReleaseStore } from './releaseStore';
